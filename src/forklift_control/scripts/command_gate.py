@@ -315,8 +315,14 @@ class CommandGate(Node):
 
     def tick(self):
         now = time.monotonic()
-        dt = min(now-self.last_tick, .1)
+        gap = now-self.last_tick
+        dt = min(gap, .1)
         self.last_tick = now
+        # Timer 20 ms; > 0,2 s nghĩa là cả tiến trình bị đơ (Pi CPU/DDS chặn publish),
+        # không phải mất lệnh. Ghi lại để đối chiếu với LOOP_STALL của esp32_bridge.
+        if gap > .2:
+            self.get_logger().warning(f'LOOP_STALL {gap:.2f}s (timer 0.02 s)',
+                                      throttle_duration_sec=1.)
         selected = None
         selected_source = None
         for source in (('teleop', 'nav') if self.autonomous else ('teleop',)):

@@ -26,7 +26,11 @@ constexpr int encoder[4][2] = {{34, 35}, {32, 14}, {5, 17}, {16, 4}};
 
 // Thông số Encoder và Hộp số bánh xe
 constexpr double encoder_motor_ppr = 11.;
-constexpr double nominal_gear_ratio = 21.3;
+// 10/11/2026: thay 4 motor GA25-370 12 V 280 rpm (1:21,3) bằng bản 60 rpm. Cùng thân motor
+// (~5960 rpm trục motor) nên 60 rpm ứng với hộp số danh nghĩa 1:103 (5960/103 ≈ 58 rpm).
+// CHƯA XÁC NHẬN tỉ số thật: quay tay bánh đúng 10 vòng, CPR = Δticks/10 (phải ≈ 4532).
+// Sai tỉ số thì odometry và mọi vận tốc PI sai đúng theo tỉ lệ đó -> đo trước khi chạy Nav2.
+constexpr double nominal_gear_ratio = 103.;
 constexpr unsigned encoder_decode_multiplier = 4;
 constexpr double nominal_encoder_cpr = encoder_motor_ppr * encoder_decode_multiplier * nominal_gear_ratio;
 
@@ -75,35 +79,40 @@ constexpr bool simple_serial = true;
 constexpr uint32_t control_period_us = 10000;
 constexpr uint32_t telemetry_period_us = 50000;  // 20 Hz
 
-// Thông số PI vận tốc bánh xe — tuning KHÔNG TẢI 29/10/2026 (lệnh G, FL/RL):
-// Kp 0,032->0,1, Ki 0,16->0,5 khởi động 0,05–0,25 s ở 0,6 rad/s, không vọt lố
-// tới 6 rad/s và khi chạy lùi. Kp 0,032 cũ có lần không khởi động ở 0,6 rad/s.
-// Kiểm lại TRÊN SÀN 29/10/2026 (xe 3–4 kg, ff 0,19+0,028·ω, cả 4 bánh, bậc
-// tiến/lùi 3 s): 0,8 / 1,6 / 4,0 rad/s sai số TB ≤ 6 % / 2 % / 1 %, vọt đỉnh ~10 %,
-// không warning stall; ở 4 rad/s bánh bám đúng ramp wheel_accel 2 rad/s².
-// So sánh ở 0,8 rad/s: 0,15/0,6 không tốt hơn (vọt +8–11 % khi tiến); 0,06/0,4
-// dính-trượt (sd 0,5–0,7 rad/s, đỉnh 2,4). Giữ 0,1/0,5. Chưa thử khi có pallet.
-// Vận tốc đo từ ticks 20 Hz với CPR danh nghĩa 937,2 (chưa hiệu chuẩn).
+// Thông số PI vận tốc bánh xe — ĐỔI MOTOR 60 rpm 10/11/2026, giá trị KHỞI ĐIỂM, CHƯA THỬ.
+// Bản cũ (motor 280 rpm, đã kiểm trên sàn 29/10): Kp 0,1 / Ki 0,5.
+// Cách suy ra: khâu bánh có độ lợi tĩnh ≈ 1/velocity_duty (rad/s trên mỗi đơn vị duty).
+// Motor cũ ~1/0,028 ≈ 36, motor mới ~1/0,14 ≈ 7 -> độ lợi giảm ~5 lần. Giữ băng thông vòng
+// kín như cũ thì nhân Kp, Ki ~4,5 lần (giữ tỉ lệ Ki/Kp = 5, tức zero PI ở 5 rad/s).
+// Nhiễu lượng tử vận tốc cũng giảm cùng tỉ lệ vì CPR tăng ~4,8 lần (1 xung/10 ms: 0,67 ->
+// 0,14 rad/s), nên Kp lớn hơn KHÔNG làm duty rung hơn bản cũ (≈ 0,07 duty mỗi xung).
+// Hộp số 1:103 phản xạ quán tính xe về motor nhỏ đi ~23 lần -> khâu nhanh hơn, ít vọt lố.
+// Chỉnh trên sàn bằng lệnh G,kp,ki,0 + floor_tune.py: dính-trượt ở 0,8 rad/s -> tăng Ki;
+// vọt > 15 % hoặc rung khi đứng tốc độ -> giảm Kp.
 constexpr forklift_mcu::Gains wheel_pi[4] = {
-  {0.1, 0.5, 0.0},  // FL
-  {0.1, 0.5, 0.0},  // FR
-  {0.1, 0.5, 0.0},  // RL
-  {0.1, 0.5, 0.0},  // RR
+  {0.45, 2.2, 0.0},  // FL
+  {0.45, 2.2, 0.0},  // FR
+  {0.45, 2.2, 0.0},  // RL
+  {0.45, 2.2, 0.0},  // RR
 };
 
 // Feedforward bù ma sát (FL, FR, RL, RR) — đặt 0 thì quay về PI thuần như cũ.
-// Không có phần này, ở tốc độ thấp (< ~0,3 m/s) khâu I phải tích lũy vài giây
-// mới đủ duty để bánh bứt khỏi ma sát tĩnh, rồi bánh giật quá đà.
+// Không có phần này, ở tốc độ thấp khâu I phải tích lũy vài giây mới đủ duty để bánh
+// bứt khỏi ma sát tĩnh, rồi bánh giật quá đà.
 // wheel_static_duty: duty nhỏ nhất để bánh VẪN QUAY ĐỀU ở tốc độ thấp (đo bằng
 //   lệnh P, giảm dần duty tới khi bánh dừng) — không lấy duty bứt khởi động.
 // wheel_velocity_duty: duty thêm cho mỗi rad/s = (duty2-duty1)/(v2-v1) từ dòng V.
-// Ràng buộc: static < max_duty và velocity*max_wheel_rad_s <= max_duty.
-// Đo 29/10/2026 TRÊN SÀN, xe 3–4 kg, không pallet (lệnh P cả 4 bánh, xung
-// tiến/lùi): bứt khởi động 0,25–0,28; giữ quay ~0,22 tiến / ~0,19 lùi; khớp
-// 1–6 rad/s duty ≈ 0,19 + 0,028·ω, 4 bánh lệch nhau ≤ 0,3 rad/s nên dùng chung.
-// (Không tải khi kê bánh chỉ cần ~0,12 + 0,02·ω.) Chưa đo khi có pallet.
-constexpr double wheel_static_duty[4] = {0.19, 0.19, 0.19, 0.19};
-constexpr double wheel_velocity_duty[4] = {0.028, 0.028, 0.028, 0.028};
+// Ràng buộc firmware: static < max_duty và velocity*max_wheel_rad_s <= max_duty.
+// Motor cũ 280 rpm đo 29/10 trên sàn: 0,19 + 0,028·ω (kê bánh 0,12 + 0,02·ω).
+// MOTOR MỚI 60 rpm — ƯỚC LƯỢNG 10/11/2026, CHƯA ĐO:
+//  - velocity: điện áp phản điện ~ tỉ lệ tốc độ trục motor. Không tải 60 rpm = 6,28 rad/s ở
+//    100 % (12 V), trừ phần ma sát ~0,12 -> (1-0,12)/6,28 ≈ 0,14 duty/(rad/s).
+//  - static: ma sát trong motor (~0,12 khi kê bánh, cùng thân motor) giữ nguyên; phần do tải
+//    sàn (cũ +0,07) chia cho tỉ số truyền mới ~4,8 -> +0,015 -> ~0,13.
+//  => duty ≈ 0,13 + 0,14·ω; 6 rad/s cần ~0,97: SÁT TRẦN, gần như không còn dư cho PI.
+// Đo lại bằng lệnh P trên sàn (0,3/0,5/0,7/0,9 tiến và lùi) rồi khớp đường thẳng.
+constexpr double wheel_static_duty[4] = {0.13, 0.13, 0.13, 0.13};
+constexpr double wheel_velocity_duty[4] = {0.14, 0.14, 0.14, 0.14};
 
 // =============================================================================
 // THÔNG SỐ TRỤC VÍT ME VÀ HÀNH TRÌNH NÂNG HẠ
@@ -156,7 +165,10 @@ inline forklift_mcu::Config control_config() {
   }
   // Lệnh P (duty thô, bỏ qua PI) chỉ dùng khi kê bánh đo trên bàn.
   c.bench_duty_command = base_bench_profile;
-  c.max_wheel_rad_s = 10.;
+  // 10 -> 7 rad/s (10/11/2026, motor 60 rpm): không tải chỉ ~6,28 rad/s nên 10 vô nghĩa, và
+  // ràng buộc velocity_duty*max_wheel_rad_s <= max_duty (0,14*10 = 1,4 > 1) sẽ làm config
+  // không hợp lệ (capabilities 0). 0,14*7 = 0,98 hợp lệ; ROS vẫn giữ trần 6 rad/s.
+  c.max_wheel_rad_s = 7.;
   // Ramp tăng/giảm tốc bánh (rad/s²). Mặc định core 2,0 = chỉ ~0,38 rad/s² thân xe
   // khi quay (r 0,05 / k 0,26) và 0,1 m/s² khi đi ngang: 30/10/2026 xung quay
   // 0,25 rad/s cần ~0,65 s mới dừng, lố ~9° quanh đích; đi ngang 0,09 m/s trôi 4-7 cm.

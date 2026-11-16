@@ -3,6 +3,7 @@
 // Samsung Research America, @artofnothingness Alexey Budyakov (Apache-2.0).
 #include <chrono>
 #include <nav2_core/exceptions.hpp>
+#include <nav2_util/node_utils.hpp>
 #include <nav2_mppi_controller/controller.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include "forklift_navigation/route_guard.hpp"
@@ -20,15 +21,49 @@ class GuardedMPPIController : public nav2_mppi_controller::MPPIController {
   // velocity smoother 1,2 rad/s² (navigation_real smoother_accel). 03/11 00:45 nạp max_duty
   // 1,0: đủ lực ở tốc độ thấp hơn, quay nhanh thì lố góc do trễ Wi-Fi -> 0,35-0,45 như Spin.
   // Chưa hiệu chuẩn.
-  static constexpr double rotate_min_=0.35,rotate_max_=0.45,rotate_decel_=1.2;
+  // 12/11/2026 (người dùng yêu cầu): đổi thành tham số <plugin>.rotate_*; mặc định = giá trị cũ
+  // (SIM không đổi). Xe thật (navigation.launch.py, amcl_profile real) đặt riêng, xem bên dưới.
+  double rotate_min_{0.35},rotate_max_{0.45},rotate_decel_{1.2};
+  // rotate_lag_ (s): trễ lệnh tới bánh (Wi-Fi + smoother + ramp firmware). Quãng trôi sau khi
+  // ngắt = w²/(2a) + w*lag. Log 12/11 (17:35, 22:25): chỉ tính w²/(2a) ~ 0,05 rad trong khi xe
+  // thật trôi 0,12-0,16 rad (Spin đo) -> lố, quay ngược, lố tiếp -> lắc 2-3 lần tới "Failed to make
+  // progress". 0 = như cũ. settle_tolerance_: còn lệch hơn mức này thì quay sửa tiếp (cũ 0,045).
+  // max_corrections_: số lượt quay tối đa mỗi lần sửa góc; hết lượt mà vẫn lệch thì chấp nhận,
+  // MPPI bám đường tiếp (tự chỉnh góc khi chạy). 0 = không giới hạn như cũ.
+  double rotate_lag_{0.},settle_tolerance_{0.045};
+  int max_corrections_{0},corrections_{0};
+  // Hết lượt sửa góc thì không kích hoạt lại cho tới đường mới (setPlan), tránh vòng
+  // BRAKE -> ROTATE -> bỏ -> BRAKE ngay chu kỳ sau khi xe vẫn đứng trong bán kính điểm cuối.
+  bool heading_given_up_{false};
   enum Mode {TRACK,BRAKE,ROTATE,SETTLE};
   Mode mode_{TRACK};
   double target_yaw_{0.};
   geometry_msgs::msg::PoseStamped final_goal_;
   bool reset_after_recovery_{false};
 public:
+  void configure(
+    const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,std::string name,
+    const std::shared_ptr<tf2_ros::Buffer> tf,
+    const std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros) override {
+    Base::configure(parent,name,tf,costmap_ros);
+    auto node=parent.lock();
+    auto get=[&](const std::string & key,double fallback) {
+      nav2_util::declare_parameter_if_not_declared(node,name+"."+key,rclcpp::ParameterValue(fallback));
+      return node->get_parameter(name+"."+key).as_double();
+    };
+    rotate_min_=get("rotate_min",rotate_min_);rotate_max_=get("rotate_max",rotate_max_);
+    rotate_decel_=get("rotate_decel",rotate_decel_);rotate_lag_=get("rotate_lag",rotate_lag_);
+    settle_tolerance_=get("rotate_settle_tolerance",settle_tolerance_);
+    nav2_util::declare_parameter_if_not_declared(node,name+".rotate_max_corrections",rclcpp::ParameterValue(max_corrections_));
+    max_corrections_=node->get_parameter(name+".rotate_max_corrections").as_int();
+    if(!(rotate_min_>0. && rotate_max_>=rotate_min_ && rotate_decel_>0. && rotate_lag_>=0. && settle_tolerance_>0.))
+      throw std::runtime_error("GuardedMPPIController: invalid rotate_* parameters");
+    RCLCPP_INFO(logger_,"Guarded MPPI rotate %.2f-%.2f rad/s, decel %.2f, lag %.2f s, tolerance %.3f rad, max corrections %d",
+      rotate_min_,rotate_max_,rotate_decel_,rotate_lag_,settle_tolerance_,max_corrections_);
+  }
+
   void setPlan(const nav_msgs::msg::Path & path) override {
-    mode_=TRACK;reset_after_recovery_=false;
+    mode_=TRACK;reset_after_recovery_=false;heading_given_up_=false;
     if(!path.poses.empty()) {final_goal_=path.poses.back();final_goal_.header=path.header;}
     reset();  // Do not warm-start a new FollowPath leg with the previous gear.
     Base::setPlan(path);
@@ -68,8 +103,8 @@ public:
         std::min(correction_radius,.8*tolerance.position.x):.02;
     }
     double heading_error=0.;
-    if(mode_==TRACK && endpoint_heading_correction(pose.pose,reference,heading_error,correction_radius)) {
-      target_yaw_=tf2::getYaw(reference.poses.back().pose.orientation);mode_=BRAKE;
+    if(mode_==TRACK && !heading_given_up_ && endpoint_heading_correction(pose.pose,reference,heading_error,correction_radius)) {
+      target_yaw_=tf2::getYaw(reference.poses.back().pose.orientation);mode_=BRAKE;corrections_=0;
       RCLCPP_INFO(logger_,"MPPI endpoint heading recovery: brake before correcting %.3f rad",heading_error);
     }
     if(mode_!=TRACK) {
@@ -81,15 +116,22 @@ public:
       }
       if(mode_==SETTLE) {
         if(std::abs(speed.angular.z)<.015) {
-          if(std::abs(error)>.045)mode_=ROTATE;
-          else {mode_=TRACK;reset_after_recovery_=true;RCLCPP_INFO(logger_,"MPPI endpoint heading recovered; resume selected path");}
+          if(std::abs(error)>settle_tolerance_ && (max_corrections_<=0 || corrections_<max_corrections_))mode_=ROTATE;
+          else {
+            mode_=TRACK;reset_after_recovery_=true;
+            if(std::abs(error)>settle_tolerance_)heading_given_up_=true;
+            if(std::abs(error)>settle_tolerance_)
+              RCLCPP_WARN(logger_,"MPPI endpoint heading: %d corrections used, %.3f rad left; resume selected path",corrections_,error);
+            else RCLCPP_INFO(logger_,"MPPI endpoint heading recovered; resume selected path");
+          }
         }
         return command;
       }
       // Quãng trượt theo vận tốc góc ĐO được: lúc mới bắt đầu ~0 nên vẫn quay, càng nhanh thì
       // phanh càng sớm; sai lệch còn lại > 0,045 rad thì SETTLE cho quay tiếp lần nữa.
-      const double coast=speed.angular.z*speed.angular.z/(2.*rotate_decel_);
-      if(std::abs(error)<std::max(.02,coast)){mode_=SETTLE;return command;}
+      const double w=std::abs(speed.angular.z);
+      const double coast=w*w/(2.*rotate_decel_)+w*rotate_lag_;
+      if(std::abs(error)<std::max(.02,coast)){mode_=SETTLE;++corrections_;return command;}
       command.twist.angular.z=std::copysign(std::clamp(1.2*std::abs(error),rotate_min_,rotate_max_),error);
       nav_msgs::msg::Path sweep;sweep.header=pose.header;sweep.poses.push_back(pose);
       for(int i=1;i<=12;++i) {

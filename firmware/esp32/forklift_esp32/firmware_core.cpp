@@ -261,19 +261,22 @@ bool Controller::stopped() const {
 // chỉ 1 xung encoder trong chu kỳ 10 ms đã cho tốc độ lọc 0,168 > 0,15 rad/s, nên
 // khung rung do motor bước (2500 xung/s) làm bánh đứng ở mép xung dao động ±1 xung
 // và bật fault 8 ở khoảng 4 cm. Giờ chỉ coi là bánh lăn thật khi:
-//  - quãng đường thực kể từ lúc bắt đầu nâng vượt kLiftWheelDriftTicks (rung ±1 xung
+//  - quãng đường thực kể từ lúc bắt đầu nâng vượt kLiftWheelDriftRad (rung ±1 xung
 //    có tổng ~0), hoặc
 //  - tốc độ lọc > 0,15 rad/s liên tục quá kLiftWheelMovingS (rung không kéo dài).
-// 20 xung = 0,134 rad = 5,7 mm ở mép bánh r 0,0425; bánh lăn 0,5 rad/s bị bắt trong
-// ~0,2 s. Ngưỡng danh nghĩa, chưa đo biên độ rung thật.
+// Ngưỡng tính theo GÓC bánh 0,134 rad (= 20 xung với CPR 937,2 cũ) = 5,7 mm ở mép bánh
+// r 0,0425; bánh lăn 0,5 rad/s bị bắt trong ~0,2 s. Ngưỡng danh nghĩa, chưa đo biên độ rung.
+// 10/11/2026: đổi từ số xung sang góc vì motor 60 rpm (CPR ~4532) làm 20 xung chỉ còn
+// 0,028 rad (~1,2 mm) -> rung motor bước có thể lại bật fault 8 như 30/10.
 namespace {
-constexpr int64_t kLiftWheelDriftTicks = 20;
+constexpr double kLiftWheelDriftRad = 20. * kTau / 937.2;
 constexpr double kLiftWheelMovingS = .2;
 }  // namespace
 bool Controller::wheels_moved_during_lift(const Sensors & s) const {
   for (size_t i = 0; i < 4; ++i) {
     const int64_t drift = s.ticks[i] - lift_start_ticks_[i];
-    if (drift > kLiftWheelDriftTicks || drift < -kLiftWheelDriftTicks ||
+    const double drift_rad = double(drift) * kTau / config_.encoder_cpr[i];
+    if (drift_rad > kLiftWheelDriftRad || drift_rad < -kLiftWheelDriftRad ||
         moving_s_[i] > kLiftWheelMovingS) return true;
   }
   return false;

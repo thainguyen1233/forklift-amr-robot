@@ -64,3 +64,8 @@ docker/
 # Test sources and fixtures stay local (user preference).
 test/
 tests/
+
+# Công cụ cá nhân
+.claude/
+graphify-out/
+Claude outputs/

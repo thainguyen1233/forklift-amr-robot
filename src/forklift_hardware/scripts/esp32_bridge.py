@@ -360,6 +360,12 @@ class Esp32Bridge(Node):
             self.set_parameters([Parameter('port', value=self.p['port'])])
         else:
             self.serial = SerialPort(self.p['port'], self.p['baud'])
+        # Đo khoảng cách giữa hai lần tick (chu kỳ 20 ms). 11/11/2026: nghi tiến trình
+        # trên Pi bị đơ 1-4 s (EKF "Took 2.3 s", odom cũ > 1 s mà bridge không báo
+        # TELEMETRY_TIMEOUT) -> ghi LOOP_STALL để có bằng chứng thay vì đoán.
+        self.last_tick_at = None
+        self.loop_stalls = 0
+        self.max_loop_gap = 0.
         self.create_timer(.02, self.tick, clock=Clock())
         self.get_logger().info(f'UART {self.p["serial_protocol"]}: {self.p["port"]}, baud={self.p["baud"]}, '
                                f'DTR/RTS={self.serial.modem_lines}; DISARMED, waiting for telemetry')
@@ -908,6 +914,8 @@ class Esp32Bridge(Node):
                         KeyValue(key='rx_bytes', value=str(self.serial.rx_bytes)),
                         KeyValue(key='rx_lines', value=str(self.serial.rx_lines)),
                         KeyValue(key='discarded_frames', value=str(self.serial.discarded_frames)),
+                        KeyValue(key='loop_stalls', value=str(self.loop_stalls)),
+                        KeyValue(key='max_loop_gap_s', value=f'{self.max_loop_gap:.3f}'),
                         KeyValue(key='auto_recoveries', value=str(self.auto_recoveries)),
                         KeyValue(key='modem_lines', value=self.serial.modem_lines),
                         KeyValue(key='serial_reopens', value=str(self.serial_reopens)),
@@ -958,7 +966,20 @@ class Esp32Bridge(Node):
 
     def tick(self):
         now = time.monotonic()
-        self.maybe_reopen(now)
+        if self.last_tick_at is not None:
+            gap = now - self.last_tick_at
+            self.max_loop_gap = max(self.max_loop_gap, gap)
+            if gap > .2:
+                self.loop_stalls += 1
+                self.get_logger().warning(
+                    f'LOOP_STALL {gap:.2f}s (timer 0.02 s); bridge process did not run '
+                    f'-> Pi CPU/DDS blocking, not ESP32. stalls this session: {self.loop_stalls}')
+        self.last_tick_at = now
+        lines = []
+        # Đọc TRƯỚC khi xét mở lại cổng: nếu chính bridge bị đơ vài giây thì dữ liệu
+        # ESP32 vẫn nằm trong buffer kernel và cập nhật last_rx ở đây. Trước đây
+        # maybe_reopen chạy trước, thấy last_rx cũ, đóng cổng + tcflush -> báo nhầm
+        # "4.2s without RX" và vứt telemetry đang chờ.
         if not self.transport_broken:
             try:
                 lines = self.serial.read()
@@ -966,6 +987,8 @@ class Esp32Bridge(Node):
                 self.transport_broken = True
                 self.fail(f'UART_READ: {error}')
                 lines = []
+        self.maybe_reopen(now)
+        if not self.transport_broken:
             for line in lines:
                 try:
                     state = parse_simple_state(line) if self.simple else parse_state(line)

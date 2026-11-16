@@ -27,6 +27,9 @@ def generate_launch_description():
         DeclareLaunchArgument('pallet_face_max_width',default_value='0.0'),
         # Xe that: toc do toi thieu docking/lui (m/s, rad/s) va dung sai khoang cach. 0 = SIM.
         DeclareLaunchArgument('dock_min_linear',default_value='0.0'),
+        # Toc do tien rieng cua dock_steer (xe that); 0 = dung dock_min_linear.
+        DeclareLaunchArgument('dock_align_speed',default_value='0.0'),
+        DeclareLaunchArgument('dock_insert_speed',default_value='0.0'),
         DeclareLaunchArgument('dock_min_angular',default_value='0.0'),
         DeclareLaunchArgument('dock_distance_tolerance',default_value='0.0'),
         # Xe that: dung sai goc khi ALIGN (rad, <0,055) va goc toi thieu de ORIENT goi Spin. 0 = SIM.
@@ -64,6 +67,8 @@ def generate_launch_description():
         DeclareLaunchArgument('dock_no_strafe',default_value='false'),
         # Khi dock_no_strafe: quang lui truoc khi vao lai (m) va thoi gian toi da ALIGN/INSERT (s).
         DeclareLaunchArgument('dock_reapproach_distance',default_value='0.35'),
+        # Xe that: sua lech ngang ALIGN bang quay tai cho -> di thang -> quay (khong lui thang).
+        DeclareLaunchArgument('dock_pivot_correct',default_value='false'),
         DeclareLaunchArgument('dock_steer_timeout',default_value='90.0'),
         # Xe that: dang gui lenh tien ma dist khong giam bao lau thi coi la khong tien duoc
         # (gate co toc do, banh truot). 0 = SIM, bo qua nhu truoc.
@@ -75,15 +80,27 @@ def generate_launch_description():
         DeclareLaunchArgument('nav_pick_curved',default_value='false'),
         # Xe that: NAV_DROP thu doan thang cuoi ngan (0,7/0,5 m) truoc khi quay tai cho.
         DeclareLaunchArgument('drop_short_terminal',default_value='false'),
+        # Xe that: REFINE_PICK thu lan thang cuoi ngan 0,7/0,5 m khi lan dai 0,9-1,5 m bi vat chan.
+        DeclareLaunchArgument('refine_short_terminal',default_value='false'),
         # Xe that: tha xong quay ve diem dung truoc A (A/B dong). false = SIM nhu cu.
         DeclareLaunchArgument('return_to_pick',default_value='false'),
+        # Quang lui sau khi ha pallet o o dat (m); 0 = retreat_distance trong stations.yaml.
+        DeclareLaunchArgument('drop_retreat_distance',default_value='0.0'),
         # Xe that: chiu mat phan hoi ngan qua Wi-Fi truoc khi bao loi. 0 = SIM nhu cu.
         DeclareLaunchArgument('ready_grace',default_value='0.0'),
         # Xe that: tranh vat bang costmap + replan khi dang bam duong. false = SIM nhu cu.
         DeclareLaunchArgument('replan_on_block',default_value='false'),
+        # Xe that (13/11/2026): han che huy nhiem vu giua chung - cho du lieu tuoi lai, lap
+        # duong lai/di tiep phan duong trong, lui ra cam lai pallet. false = SIM nhu cu.
+        DeclareLaunchArgument('persistent_recovery',default_value='false'),
+        DeclareLaunchArgument('recovery_timeout',default_value='120.0'),
+        DeclareLaunchArgument('hold_timeout',default_value='15.0'),
+        DeclareLaunchArgument('dock_retries',default_value='3'),
         DeclareLaunchArgument('pick_via_x',default_value='false'),
         # Xe that (skid-steer): duong quay -> di thang -> quay truoc Reeds-Shepp.
         DeclareLaunchArgument('pivot_paths',default_value='false'),
+        # false: RETURN_HOME bam duong planner bang MPPI, khong quay-di thang-quay bang Spin.
+        DeclareLaunchArgument('return_home_pivot',default_value='true'),
         Node(package='forklift_task_manager',executable='motion_mux.py',parameters=[common],output='screen',
              on_exit=EmitEvent(event=Shutdown(reason='Mission mux exited'))),
         Node(package='forklift_task_manager',executable='task_manager.py',parameters=[common,{
@@ -95,6 +112,8 @@ def generate_launch_description():
             'pallet_face_min_width':ParameterValue(LaunchConfiguration('pallet_face_min_width'),value_type=float),
             'pallet_face_max_width':ParameterValue(LaunchConfiguration('pallet_face_max_width'),value_type=float),
             'dock_min_linear':ParameterValue(LaunchConfiguration('dock_min_linear'),value_type=float),
+            'dock_align_speed':ParameterValue(LaunchConfiguration('dock_align_speed'),value_type=float),
+            'dock_insert_speed':ParameterValue(LaunchConfiguration('dock_insert_speed'),value_type=float),
             'dock_min_angular':ParameterValue(LaunchConfiguration('dock_min_angular'),value_type=float),
             'dock_distance_tolerance':ParameterValue(LaunchConfiguration('dock_distance_tolerance'),value_type=float),
             'dock_yaw_tol':ParameterValue(LaunchConfiguration('dock_yaw_tol'),value_type=float),
@@ -112,16 +131,24 @@ def generate_launch_description():
             'pulse_yaw_from_odom':ParameterValue(LaunchConfiguration('pulse_yaw_from_odom'),value_type=bool),
             'dock_no_strafe':ParameterValue(LaunchConfiguration('dock_no_strafe'),value_type=bool),
             'dock_reapproach_distance':ParameterValue(LaunchConfiguration('dock_reapproach_distance'),value_type=float),
+            'dock_pivot_correct':ParameterValue(LaunchConfiguration('dock_pivot_correct'),value_type=bool),
             'dock_steer_timeout':ParameterValue(LaunchConfiguration('dock_steer_timeout'),value_type=float),
             'dock_no_motion':ParameterValue(LaunchConfiguration('dock_no_motion'),value_type=float),
             'dock_settle':ParameterValue(LaunchConfiguration('dock_settle'),value_type=float),
             'nav_pick_curved':ParameterValue(LaunchConfiguration('nav_pick_curved'),value_type=bool),
             'drop_short_terminal':ParameterValue(LaunchConfiguration('drop_short_terminal'),value_type=bool),
+            'refine_short_terminal':ParameterValue(LaunchConfiguration('refine_short_terminal'),value_type=bool),
             'return_to_pick':ParameterValue(LaunchConfiguration('return_to_pick'),value_type=bool),
+            'drop_retreat_distance':ParameterValue(LaunchConfiguration('drop_retreat_distance'),value_type=float),
             'ready_grace':ParameterValue(LaunchConfiguration('ready_grace'),value_type=float),
             'replan_on_block':ParameterValue(LaunchConfiguration('replan_on_block'),value_type=bool),
+            'persistent_recovery':ParameterValue(LaunchConfiguration('persistent_recovery'),value_type=bool),
+            'recovery_timeout':ParameterValue(LaunchConfiguration('recovery_timeout'),value_type=float),
+            'hold_timeout':ParameterValue(LaunchConfiguration('hold_timeout'),value_type=float),
+            'dock_retries':ParameterValue(LaunchConfiguration('dock_retries'),value_type=int),
             'pick_via_x':ParameterValue(LaunchConfiguration('pick_via_x'),value_type=bool),
             'pivot_paths':ParameterValue(LaunchConfiguration('pivot_paths'),value_type=bool),
+            'return_home_pivot':ParameterValue(LaunchConfiguration('return_home_pivot'),value_type=bool),
             'pallet_face_width':ParameterValue(LaunchConfiguration('pallet_face_width'),value_type=float)}],output='screen',
              on_exit=EmitEvent(event=Shutdown(reason='Mission manager exited'))),
         Node(package='forklift_task_manager',executable='mission_input.py',parameters=[common,{

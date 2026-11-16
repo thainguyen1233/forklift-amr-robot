@@ -8,6 +8,7 @@ from ament_index_python.packages import get_package_share_directory as share
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
+from launch.substitutions import PythonExpression
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -34,6 +35,10 @@ def generate_launch_description():
         # global costmap chờ "frame does not exist" tới khi bấm 2D Pose Estimate (02/11/2026).
         # true: so khớp LiDAR với toàn bản đồ một lần lúc khởi động rồi gửi /initialpose.
         DeclareLaunchArgument('auto_localize',default_value='true',choices=['true','false']),
+        # 12/11/2026 (người dùng yêu cầu): false = phòng gần đối xứng cho hai tư thế ngang điểm vẫn
+        # TỰ GỬI tư thế (ưu tiên tư thế gần pose đã nhớ, bỏ tư thế đè tường, rồi điểm cao nhất),
+        # không bắt bấm 2D Pose Estimate. true = như cũ: không gửi, người vận hành đặt tay.
+        DeclareLaunchArgument('localize_strict',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('publish_robot_description',default_value='true',choices=['true','false']),
         DeclareLaunchArgument('controller',default_value='mppi',choices=['mppi','rpp']),
         # 0,80 m: mep truoc footprint (0,461) con hoi 0,34 m toi mat pallet cho sai
@@ -76,6 +81,13 @@ def generate_launch_description():
         # vi be lai. Hau qua: lech ngang 7,4 cm lap y het qua 8 vong Re-approach -> DOCK_TIMEOUT.
         # 0,12 m/s dua banh trong len 1,76 rad/s. Van la toc do bo, chua do lai tren san khac.
         DeclareLaunchArgument('dock_min_linear',default_value='0.12'),
+        # 09/11/2026 (nguoi dung yeu cau): toc do TIEN cua ALIGN 0,20 m/s va INSERT 0,15 m/s;
+        # lui van dung dock_min_linear 0,12. Chua thu tren san: o 0,12 xe lo ~0,1 m do tre
+        # lenh ~1 s, nen o 0,20 co the lo ~0,17 m (> back_margin 0,06 -> ALIGN lui lai nhieu hon).
+        # 11/11/2026 (nguoi dung yeu cau): ALIGN 0,20 -> 0,15 m/s cho cham hon, it lo hon.
+        # Van > dock_min_linear 0,12 (muc banh cao su con be lai duoc). Chua thu tren san.
+        DeclareLaunchArgument('dock_align_speed',default_value='0.15'),
+        DeclareLaunchArgument('dock_insert_speed',default_value='0.15'),
         # 0,15 rad/s ~ 0,8 rad/s banh: chay deu tren san sau ff 0,19+0,028w (29/10).
         # 0,30 cu + tre lenh ~1 s lam ALIGN dao dong goc +-15 do toi DOCK_TIMEOUT.
         # 30/10: 0,15 cung stall ca 4 banh khi quay tai cho -> 0,25 rad/s (~1,3 rad/s banh).
@@ -83,7 +95,13 @@ def generate_launch_description():
         # 03/11: banh cao su quay tai cho 0,30 van stall ca 4 banh (WHEEL_TRACKING_WARNING lien
         # tuc) khi max_duty con 0,70 -> 0,45. Sau khi nap max_duty 1,0 (03/11 00:45) quay du luc
         # nhung lo goc -> 0,35. Chua hieu chuan.
-        DeclareLaunchArgument('dock_min_angular',default_value='0.35'),
+        # 11/11/2026 (nguoi dung yeu cau): 0,35 -> 0,30 rad/s cho cham hon. Muc 0,30 tung stall
+        # 03/11 nhung khi do max_duty 0,70 va motor 280 rpm; nay max_duty 1,0 + motor 60 rpm
+        # (mo-men lon hon). Chua thu: neu WHEEL_TRACKING_WARNING ca 4 banh khi xoay thi tra 0,35.
+        # 12/11/2026 (nguoi dung yeu cau): 0,30 -> 0,25 rad/s (~1,33 rad/s banh) cho ALIGN quay tai
+        # cho cham hon; lead xung tu tinh lai: 0,25^2/2 + 0,25*0,08 ~ 0,05 rad. Chua thu tren san
+        # o motor 60 rpm: neu WHEEL_TRACKING_WARNING ca 4 banh khi xoay thi tra 0,30.
+        DeclareLaunchArgument('dock_min_angular',default_value='0.25'),
         # 0,06 m/s con troi ~0,3 s (~1,8 cm) sau khi lenh ve 0: dung sai 8 mm se tien/lui
         # qua lai quanh dich. 15 mm du cho dung truoc pallet va do sau cam cang.
         DeclareLaunchArgument('dock_distance_tolerance',default_value='0.03'),
@@ -98,9 +116,25 @@ def generate_launch_description():
         # Banh cao su (khong di ngang): con lech ngang thi lui quang nay roi vao lai.
         # 0,20 cu chi sua ~2 mm/luot -> DOCK_TIMEOUT (30/10/2026). Can cho trong phia sau.
         DeclareLaunchArgument('dock_reapproach_distance',default_value='0.35'),
+        # true (mac dinh): RETURN_HOME quay tai cho -> di thang -> quay, giong NAV_PICK luc dau.
+        # false: lap duong bang planner cua NAV_PICK (PalletX/hanh lang thang cuoi) roi MPPI bam
+        # -> duong cong Reeds-Shepp vong rong; 09/11/2026 01:15 thu false thi RETURN_HOME huy 3 lan.
+        DeclareLaunchArgument('return_home_pivot',default_value='true'),
+        # Lui sau khi ha pallet o o dat, khong ve Home (09/11/2026).
+        DeclareLaunchArgument('drop_retreat_distance',default_value='0.5'),
+        # 09/11/2026: lui thang + Stanley lam lech ngang tang dan (0,087 -> 0,124 m qua 4 luot).
+        # true = quay tai cho huong ve duong tam, di thang, quay vuong mat pallet. Chua thu tren xe.
+        DeclareLaunchArgument('dock_pivot_correct',default_value='true'),
         DeclareLaunchArgument('dock_steer_timeout',default_value='90.0'),
         DeclareLaunchArgument('dock_no_motion',default_value='2.0'),
         DeclareLaunchArgument('dock_settle',default_value='1.5'),
+        # 13/11/2026 (nguoi dung yeu cau): han che huy nhiem vu giua chung. Chi huy khi that su
+        # khong lam duoc: da thu phuc hoi qua recovery_timeout (s), mat du lieu qua hold_timeout (s),
+        # cam pallet hong qua dock_retries lan, E-stop, loi cang, nguoi van hanh huy/chuyen tay.
+        DeclareLaunchArgument('persistent_recovery',default_value='true',choices=['true','false']),
+        DeclareLaunchArgument('recovery_timeout',default_value='120.0'),
+        DeclareLaunchArgument('hold_timeout',default_value='15.0'),
+        DeclareLaunchArgument('dock_retries',default_value='3'),
         # Phải khớp real.launch.py wheel_type:= trên Pi.
         DeclareLaunchArgument('wheel_type',default_value='rubber',choices=['rubber','mecanum']),
         OpaqueFunction(function=description),
@@ -132,7 +166,10 @@ def generate_launch_description():
             # sàn (WHEEL_TRACKING_WARNING [FL,FR,RL,RR]). Đo gyro: quay thật chỉ ~0,15 rad/s ở mọi
             # lệnh 0,23-0,84 rad/s (mô-men giới hạn). Trần 0,40 = max_wz của command gate (người
             # dùng chọn thử); min <= max. Chưa đo lại: kiểm tra spin_overshoot.
-            'spin_min_rotational_vel':'0.35','spin_max_rotational_vel':'0.40',
+            # 11/11/2026 (nguoi dung yeu cau): 0,35-0,40 -> 0,30-0,33 rad/s. Log 11/11 ROTATE_DROP
+            # do duoc ~0,38 rad/s thuc (motor 60 rpm bam lenh). Min >= dock_min_angular 0,30.
+            # Chua thu o muc moi: neu 4 banh stall khi quay tai cho thi tra 0,35-0,40.
+            'spin_min_rotational_vel':'0.30','spin_max_rotational_vel':'0.33',
             # Footprint robot.yaml đã gồm bánh và mũi càng; padding 1 cm của SIM chỉ ăn
             # vào khe hở sát tường vốn đã bị lệch bản đồ/AMCL 3-5 cm (02/11/2026).
             'footprint_padding':'0.0'}),
@@ -146,6 +183,8 @@ def generate_launch_description():
             'pallet_face_min_width':LaunchConfiguration('pallet_face_min_width'),
             'pallet_face_max_width':LaunchConfiguration('pallet_face_max_width'),
             'dock_min_linear':LaunchConfiguration('dock_min_linear'),
+            'dock_align_speed':LaunchConfiguration('dock_align_speed'),
+            'dock_insert_speed':LaunchConfiguration('dock_insert_speed'),
             'dock_min_angular':LaunchConfiguration('dock_min_angular'),
             # Do 03/11 (Spin 1,0 rad, san 0,50 rad/s): xe con quay 0,28-0,37 rad/s luc Spin bao
             # xong, troi them 0,16-0,20 rad. Do lai 03/11 01:00 o 0,35-0,45 rad/s, 4 lan +-90 do:
@@ -154,7 +193,9 @@ def generate_launch_description():
             # 08/11/2026: nang Spin len 0,55-0,60 rad/s; quang troi ti le ~omega^2 nen uoc luong
             # 0,10 * (0,6/0,45)^2 ~ 0,18 (do cu 03/11 o 0,50 rad/s: 0,16-0,20). CHUA DO o toc do moi;
             # task_manager tu hoc tiep, do lai 4 lan +-90 do roi chinh.
-            'spin_overshoot':'0.17',
+            # 11/11/2026: Spin cham lai 0,33 rad/s -> quang troi ~omega^2: 0,17*(0,33/0,40)^2 ~ 0,12.
+            # Uoc luong, task_manager tu hoc tiep trong phien.
+            'spin_overshoot':'0.12',
             'dock_distance_tolerance':LaunchConfiguration('dock_distance_tolerance'),
             'dock_yaw_tol':LaunchConfiguration('dock_yaw_tol'),
             'orient_min_yaw':LaunchConfiguration('orient_min_yaw'),
@@ -170,16 +211,25 @@ def generate_launch_description():
             # motor yeu) -> can chinh bang tien + be lai, khong dung vy.
             'dock_no_strafe':'true',
             'dock_reapproach_distance':LaunchConfiguration('dock_reapproach_distance'),
+            'dock_pivot_correct':LaunchConfiguration('dock_pivot_correct'),
             'dock_steer_timeout':LaunchConfiguration('dock_steer_timeout'),
             # 2 s: xung 0,12 m/s dang chay thi 2 s di 0,24 m, nen 5 mm trong 2 s chac chan la
             # khong chay. Nho hon thi tre lenh/ramp ~1 s de bao dong gia.
             'dock_no_motion':LaunchConfiguration('dock_no_motion'),
             # 1,5 s: do 04/11 xe con troi 8 cm va 0,08 rad trong 0,46 s sau khi gui lenh 0.
             'dock_settle':LaunchConfiguration('dock_settle'),
+            'persistent_recovery':LaunchConfiguration('persistent_recovery'),
+            'recovery_timeout':LaunchConfiguration('recovery_timeout'),
+            'hold_timeout':LaunchConfiguration('hold_timeout'),
+            'dock_retries':LaunchConfiguration('dock_retries'),
             # Duong cong toi diem dung thang hang pallet thay vi bo NAV_PICK roi de ALIGN
             # quay tai cho + di ngang; sat pallet thi lui ra truoc.
             'pick_via_x':LaunchConfiguration('pick_via_x'),
-            'nav_pick_curved':'true','drop_short_terminal':'true','return_to_pick':'true','ready_grace':'1.0','replan_on_block':'true','pivot_paths':'true',
+            'nav_pick_curved':'true','drop_short_terminal':'true','refine_short_terminal':'true','return_to_pick':'false','ready_grace':'1.0','replan_on_block':'true','pivot_paths':'true',
+            # 09/11/2026 (nguoi dung yeu cau): BO RETURN_HOME (return_to_pick false o tren). Ha pallet
+            # xong chi lui drop_retreat_distance roi DONE, xe dung tai do.
+            'drop_retreat_distance':LaunchConfiguration('drop_retreat_distance'),
+            'return_home_pivot':LaunchConfiguration('return_home_pivot'),
             # dock_lateral_tol 0,025 -> 0,04 (04/11/2026): 0,025 la nguong tu thoi banh mecanum
             # (di ngang duoc, sua truc tiep). Banh cao su phai lui 0,35 m roi tien lai de sua
             # lech ngang; do lap lai cua chu trinh do do duoc ~0,03 m nen 0,025 khong bao gio
@@ -193,5 +243,18 @@ def generate_launch_description():
         # trước khi scan tới thì không ghi đè. 120 s vì scan qua Wi-Fi có lúc tới rất muộn.
         Node(package='forklift_navigation',executable='auto_localize.py',
              arguments=['--global','--strict','--if-unlocalized','--wait','120'],
+             parameters=[{'use_sim_time':False}],output='screen',
+             condition=IfCondition(PythonExpression(["'",LaunchConfiguration('auto_localize'),"'=='true' and '",
+                                                     LaunchConfiguration('localize_strict'),"'=='true'"]))),
+        Node(package='forklift_navigation',executable='auto_localize.py',
+             arguments=['--global','--if-unlocalized','--wait','120'],
+             parameters=[{'use_sim_time':False}],output='screen',
+             condition=IfCondition(PythonExpression(["'",LaunchConfiguration('auto_localize'),"'=='true' and '",
+                                                     LaunchConfiguration('localize_strict'),"'!='true'"]))),
+        # 12/11/2026 (người dùng yêu cầu): nhớ pose AMCL mỗi 2 s vào ~/.ros/forklift_last_pose.json.
+        # Lần khởi động sau, phòng gần đối xứng cho hai tư thế ngang điểm thì auto_localize chọn
+        # tư thế gần pose nhớ (≤ 0,5 m, ≤ 35°) thay vì bắt đặt 2D Pose Estimate tay.
+        Node(package='forklift_navigation',executable='auto_localize.py',name='pose_memory',
+             arguments=['--remember'],
              parameters=[{'use_sim_time':False}],condition=IfCondition(LaunchConfiguration('auto_localize')),output='screen'),
     ])

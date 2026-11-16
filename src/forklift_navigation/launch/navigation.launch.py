@@ -78,6 +78,13 @@ def setup(context):
             # Không tự đặt pose (0,0,0) lúc khởi động: guard sẽ báo READY với pose sai.
             # Bắt buộc 2D Pose Estimate trên RViz.
             set_initial_pose=False)
+        # 12/11/2026 (người dùng yêu cầu): global costmap xe thật chỉ ĐÁNH DẤU vật cản trong 4 m
+        # (cũ 9,5 m). Quay tại chỗ khi chở hàng, bánh cao su trượt -> AMCL lệch góc vài độ; lệch
+        # 4° vẽ tường cách 3 m lệch ~21 cm vào vùng trống (ô 4 cm) -> NAV_DROP báo chặn ảo
+        # (ROUTE_BLOCKED_NAV_DROP 12/11 09:11, "unclassified", vài giây sau tự sạch). Tường xa đã có
+        # trong static map. raytrace_max_range giữ 10 m để tia dài vẫn XÓA vết cũ. Local costmap
+        # và SIM giữ nguyên. Chưa đo lại: 4 m vẫn lệch ~28 cm ở 4°, nếu còn chặn ảo thì hạ tiếp.
+        config['global_costmap']['global_costmap']['ros__parameters']['obstacle_layer']['scan']['obstacle_max_range']=4.0
     # Bánh cao su skid-steer: AMCL dùng mô hình vi sai (không lan particle theo
     # phương ngang) và smoother khóa vy = 0, đè cả smoother_max_lateral của xe thật.
     # MPPI vốn đã DiffDrive (vy_max 0) nên không đổi.
@@ -95,6 +102,15 @@ def setup(context):
         # Nav2 trên Pi). Xe chậm (<=0,25 m/s) nên 600 mẫu vẫn đủ phủ. Rỗng = như SIM.
         batch=LaunchConfiguration('mppi_batch_size').perform(context)
         if batch:config['controller_server']['ros__parameters']['FollowPath']['batch_size']=int(batch)
+        # 12/11/2026 (người dùng yêu cầu): MPPI quay tại chỗ sửa góc (cusp/cuối đường) trên xe thật.
+        # Giống Spin của task_manager (0,30-0,33 rad/s, đo trôi 0,12-0,16 rad): ngắt sớm theo trễ
+        # 0,4 s (0,3 rad/s * 0,4 = 0,12 rad + w²/2a), dung sai 0,08 rad (= ngưỡng kích hoạt sửa
+        # góc), tối đa 2 lượt rồi để MPPI bám tiếp. Chưa đo trên sàn: lố thì tăng rotate_lag,
+        # thiếu góc thì giảm. SIM giữ giá trị cũ trong guarded_mppi_controller.cpp.
+        if LaunchConfiguration('amcl_profile').perform(context)=='real':
+            config['controller_server']['ros__parameters']['FollowPath'].update(
+                rotate_min=.30,rotate_max=.33,rotate_decel=1.2,rotate_lag=.4,
+                rotate_settle_tolerance=.08,rotate_max_corrections=2)
     if p6:
         control=config['controller_server']['ros__parameters']
         control['goal_checker_plugins'].append('pickup_goal_checker')

@@ -136,7 +136,7 @@ void printHelp() {
   Serial.println("PWM: integer -100..100 percent; negative = reverse; 0 = stop");
   Serial.println("D = stop all; Z = zero encoders; ? = help");
   Serial.println("One command keeps running until a new command or D.");
-  Serial.println("Encoder RPM uses nominal 937.2 counts/wheel revolution.");
+  Serial.println("Encoder RPM uses nominal 4532 counts/wheel revolution (60 rpm motor, 1:103).");
 }
 
 void zeroEncoders() {

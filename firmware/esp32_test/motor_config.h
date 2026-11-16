@@ -29,5 +29,5 @@ const int PWM_MAX = (1 << PWM_RESOLUTION) - 1;
 // Gia tri danh nghia: 11 chu ky/kenh/vong motor, hop so 21.3, doc x4.
 // Can do lai so dem tren mot vong truc ra de hieu chuan RPM thuc te.
 const float ENCODER_PPR = 11.0f;
-const float GEAR_RATIO = 21.3f;
-const float COUNTS_PER_WHEEL_REV = ENCODER_PPR * GEAR_RATIO * 4.0f;  // 937.2
+const float GEAR_RATIO = 103.0f;  // 10/11/2026 motor 60 rpm (danh nghĩa); motor 280 rpm cũ: 21.3
+const float COUNTS_PER_WHEEL_REV = ENCODER_PPR * GEAR_RATIO * 4.0f;  // 4532 (cũ 937.2)

@@ -26,6 +26,8 @@ from nav2_msgs.srv import IsPathValid, ClearEntireCostmap
 from nav2_msgs.msg import SpeedLimit
 from visualization_msgs.msg import Marker, MarkerArray
 from action_msgs.srv import CancelGoal
+from rcl_interfaces.msg import Log
+from collections import deque
 # ros_gz chỉ có trên máy chạy Gazebo; xe thật (external/none) không cần contact sensor.
 try:from ros_gz_interfaces.msg import Contacts
 except ImportError:Contacts=None
@@ -36,6 +38,30 @@ from forklift_task_manager.docking import detect_face, clamp, wrap, can_advance
 from forklift_task_manager import avoidance as av
 from forklift_task_manager.mission_route import (station_poses, straight_samples, load_approved_route,
     DYNAMIC_PLANNERS, path_statistics, choose_navigation_candidate)
+# 09/11/2026: Nav2 Humble không trả mã lỗi trong kết quả action (chỉ status 6 = ABORTED), nên
+# mission chỉ báo "ACTION_FAILED_6". Lấy lý do từ /rosout của controller/behavior/planner trong
+# lúc goal chạy và đổi sang mã cụ thể. (chuỗi trong log Nav2, mã ngắn, giải thích)
+NAV2_LOGGERS=('controller_server','MPPIController','behavior_server','planner_server','bt_navigator','smoother_server')
+NAV2_REASONS=(
+    ('approved reference blocked','PATH_BLOCKED','0,45 m duong phia truoc cham vat can tren local costmap'),
+    ('Collision Ahead','SPIN_COLLISION','Spin dung giua chung: quay tiep thi footprint cham vat can'),
+    # Spin.time_allowance = 4 + |goc|/0,1 s (rotate_in_place): hết giờ = xe quay TB < ~0,1 rad/s.
+    ('Exceeded time allowance','SPIN_TIMEOUT','Spin het thoi gian: xe quay qua cham (trung binh < ~0,1 rad/s; banh ket/pin yeu/san truot)'),
+    ('endpoint heading recovery footprint collision','TURN_COLLISION','quay tai cho sua goc cuoi duong se cham vat can'),
+    ('selected prediction footprint collision','PREDICTION_COLLISION','quy dao MPPI vua chon cham vat can'),
+    ('Failed to make progress','NO_PROGRESS','xe khong di duoc 8 cm trong 8 s (ket banh, quay tai cho qua lau)'),
+    ('outside approved route corridor','OFF_ROUTE','xe lech khoi duong da duyet qua 12 cm'),
+    ('requests lateral travel','BAD_COMMAND','MPPI ra lenh khong hop le (NaN hoac di ngang)'),
+    ('Starting point in lethal','START_IN_LETHAL','diem xuat phat nam trong o vat can'),
+    ('Goal-aligned approach corridor','GOAL_CORRIDOR_BLOCKED','hanh lang thang cuoi vao dich bi chan'),
+    ('No route to terminal corridor entry','NO_ROUTE','planner khong tim duoc duong toi dau hanh lang cuoi'),
+    ('failed to create plan','NO_ROUTE','planner khong lap duoc duong'),
+    ('extrapolation','TF_STALE','TF/odom tre (Wi-Fi), Nav2 khong biet vi tri hien tai'),
+    ('transform','TF_ERROR','loi TF giua map/odom/base_link'),
+)
+# Các lý do có vật cản: kèm vị trí ô chặn tính lại trên costmap.
+NAV2_BLOCK_KEYS=('PATH_BLOCKED','SPIN_COLLISION','TURN_COLLISION','PREDICTION_COLLISION','NO_PROGRESS','UNKNOWN')
+GOAL_STATUS={4:'SUCCEEDED',5:'CANCELED',6:'ABORTED'}
 from forklift_task_manager.dynamic_mission import pose_values, station_from_approach, compose, inverse, stable_face, face_spread, refined_approach, needs_pick_replan, alignment_samples
 
 
@@ -91,6 +117,13 @@ class TaskManager(Node):
         if not (0.<=self.dock_min_linear<=.15 and 0.<=self.dock_min_angular<=.5 and 0.<=self.dock_distance_tolerance<=.05
                 and 0.<=self.dock_yaw_tol<=.15 and 0.<=self.orient_min_yaw<=.3):
             raise ValueError('Invalid docking minimums/tolerance')
+        # Tốc độ TIẾN riêng cho dock_steer (xe thật, bánh cao su): ALIGN chạy nhanh hơn
+        # INSERT vì INSERT là lúc càng vào khe pallet. 0 = dùng dock_min_linear như cũ.
+        # Chiều LÙI (lố/lùi-vào-lại) vẫn dùng dock_min_linear để không lố thêm.
+        # Trần 0,25 m/s: 0,25/r 0,0425 = 5,9 rad/s, còn dưới max_wheel_speed 6 rad/s.
+        for name in ('dock_align_speed','dock_insert_speed'):
+            self.declare_parameter(name,0.);setattr(self,name,float(self.get_parameter(name).value))
+            if not 0.<=getattr(self,name)<=.25:raise ValueError(name+' must be in [0, 0.25] m/s')
         # Xe thật: gate thủ công bỏ mọi lệnh nav/docking -> xe đứng im rồi
         # DOCK_TIMEOUT sau 45 s. Kiểm tra ngay từ CHECK_READY. False = SIM.
         self.declare_parameter('require_gate_autonomous',False)
@@ -112,6 +145,13 @@ class TaskManager(Node):
         # Xe thật: NAV_DROP thử planner đoạn thẳng cuối 0,7/0,5 m trước khi quay tại chỗ.
         self.declare_parameter('drop_short_terminal',False)
         self.drop_short_terminal=bool(self.get_parameter('drop_short_terminal').value)
+        # 12/11/2026 (người dùng yêu cầu): REFINE_PICK thử làn thẳng cuối ngắn 0,7/0,5 m (Pallet07/
+        # Pallet05) khi mọi làn dài 0,9-1,5 m bị vật chắn. Vật đặt trên trục pallet cách mặt
+        # pallet ~1,2-1,4 m chắn gọn làn dài (cần trống 1,5-2,1 m) -> ROUTE_BLOCKED_REFINE_PICK
+        # dù bên cạnh còn chỗ vòng. Làn ngắn cần trống ~1,13-1,33 m; đổi lại xe vào kém thẳng,
+        # ALIGN sửa nhiều hơn. Chỉ dùng khi làn dài thất bại. false = SIM như cũ.
+        self.declare_parameter('refine_short_terminal',False)
+        self.refine_short_terminal=bool(self.get_parameter('refine_short_terminal').value)
         self.nav_pick_curved=bool(self.get_parameter('nav_pick_curved').value)
         self.dock_no_strafe=bool(self.get_parameter('dock_no_strafe').value)
         # dock_steer (không đi ngang): còn lệch ngang ở điểm chuẩn bị thì lùi thẳng
@@ -136,6 +176,13 @@ class TaskManager(Node):
         if not (.1<=self.dock_reapproach_distance<=.6 and 20.<=self.dock_steer_timeout<=300.):
             raise ValueError('Invalid dock_reapproach_distance/dock_steer_timeout')
         self.pulse_yaw_from_odom=bool(self.get_parameter('pulse_yaw_from_odom').value)
+        # 09/11/2026 xe thật: ALIGN lệch ngang 6-9 cm, lùi thẳng 0,35 m rồi Stanley tiến lại
+        # 4 lần mà lệch còn TĂNG (0,087 -> 0,124 m) -> DOCK_ALIGN_NO_PROGRESS. Bánh cao su
+        # quay chậm khi đang chạy (yaw chỉ đổi ~0,05 rad/s) nên bẻ lái không kịp nhập tâm,
+        # còn lúc lùi xe đang hướng VỀ tâm nên lùi lại đẩy xe XA tâm. true: sửa lệch ngang
+        # bằng QUAY TẠI CHỖ hướng về điểm trên đường tâm -> ĐI THẲNG -> QUAY vuông mặt pallet.
+        self.declare_parameter('dock_pivot_correct',False)
+        self.dock_pivot_correct=bool(self.get_parameter('dock_pivot_correct').value)
         if not (0.<=self.dock_min_lateral<=.1 and 0.<=self.dock_lateral_tol<=.05
                 and 0.<=self.dock_stop_accel_angular<=5. and 0.<=self.dock_stop_accel_lateral<=2.):
             raise ValueError('Invalid dock_min_lateral/dock_lateral_tol')
@@ -144,6 +191,11 @@ class TaskManager(Node):
         # A/B động: thả xong thì quay về điểm đứng trước A (trống vì pallet đã đi).
         self.declare_parameter('return_to_pick',False)
         self.return_to_pick=bool(self.get_parameter('return_to_pick').value)
+        # 09/11/2026 (người dùng yêu cầu, xe thật bỏ RETURN_HOME): quãng lùi sau khi hạ pallet
+        # ở ô đặt. 0 = dùng retreat_distance của stations.yaml (0,35 m) như cũ.
+        self.declare_parameter('drop_retreat_distance',0.)
+        self.drop_retreat_distance=float(self.get_parameter('drop_retreat_distance').value)
+        if not 0.<=self.drop_retreat_distance<=1.:raise ValueError('drop_retreat_distance must be in [0, 1] m')
         # Xe thật qua Wi-Fi: /scan_raw 4-5 Hz thỉnh thoảng hở > 0,6 s, ready tụt một
         # tin -> FEEDBACK_OR_NAVIGATION_FAULT giữa mission (31/10/2026, 3 lần). Chỉ báo
         # lỗi khi chưa sẵn sàng liên tục quá ready_grace giây. 0 = như cũ (SIM). Khi xe
@@ -157,6 +209,11 @@ class TaskManager(Node):
         # Đường "quay -> đi thẳng -> quay" thử TRƯỚC Reeds-Shepp (xe skid-steer). false = SIM.
         self.declare_parameter('pivot_paths',False)
         self.pivot_paths=bool(self.get_parameter('pivot_paths').value)
+        # 09/11/2026 (người dùng yêu cầu): false = RETURN_HOME không dùng pivot (Spin quay tại
+        # chỗ 0,35-0,40 rad/s) mà lập đường planner rồi để MPPI bám như các đoạn khác.
+        # Các đoạn NAV_PICK/REFINE_PICK/NAV_DROP vẫn theo pivot_paths.
+        self.declare_parameter('return_home_pivot',True)
+        self.return_home_pivot=bool(self.get_parameter('return_home_pivot').value)
         # Quay cuối tối đa tại đích (rad); lớn hơn thì đi hai chặng qua điểm phụ cách đích
         # pivot_approach phía sau (m).
         self.declare_parameter('pivot_final_max',.6)
@@ -191,6 +248,28 @@ class TaskManager(Node):
         self.ready_grace=float(self.get_parameter('ready_grace').value)
         if not 0.<=self.ready_grace<=2.:raise ValueError('ready_grace must be within [0, 2] s')
         self.not_ready_since=None
+        # 13/11/2026 (người dùng yêu cầu): hạn chế HỦY nhiệm vụ giữa chừng. Chỉ hủy khi thật sự
+        # không làm được (người vận hành hủy/chuyển tay, E-stop, lỗi càng nâng, hết giờ mission,
+        # đã thử phục hồi quá recovery_timeout). Bật persistent_recovery thì:
+        # - mất dữ liệu tạm thời (scan/odom/lift/ready cũ, bridge DISARMED chờ tự arm lại): đứng
+        #   yên chờ tối đa hold_timeout giây thay vì FAULT sau ready_grace;
+        # - không có đường / đường bị chặn: chờ, xóa costmap, đi tiếp phần đường cũ còn trống rồi
+        #   lập lại, tới khi hết recovery_timeout (thay cho đếm replan_attempts);
+        # - ALIGN/INSERT hỏng (lệch, mất mặt pallet, kẹt): lùi ra, căn lại và cắm lại tối đa
+        #   dock_retries lần;
+        # - RETREAT bị chặn phía sau: đứng chờ đường thông.
+        # false = như cũ (SIM, giữ nguyên kết quả kiểm thử đã có).
+        self.declare_parameter('persistent_recovery',False)
+        self.declare_parameter('recovery_timeout',120.)
+        self.declare_parameter('hold_timeout',15.)
+        self.declare_parameter('dock_retries',3)
+        self.persistent_recovery=bool(self.get_parameter('persistent_recovery').value)
+        self.recovery_timeout=float(self.get_parameter('recovery_timeout').value)
+        self.hold_timeout=float(self.get_parameter('hold_timeout').value)
+        self.dock_retries=int(self.get_parameter('dock_retries').value)
+        if not (10.<=self.recovery_timeout<=600. and 1.<=self.hold_timeout<=60. and 0<=self.dock_retries<=10):
+            raise ValueError('Invalid recovery_timeout/hold_timeout/dock_retries')
+        self.hold_since=None;self.hold_log=0.;self.last_tips_in=None
         self.nav_pick_fallback=bool(self.get_parameter('nav_pick_fallback').value)
         self.declare_parameter('require_drop_preflight',True)
         self.require_drop_preflight=bool(self.get_parameter('require_drop_preflight').value)
@@ -238,6 +317,11 @@ class TaskManager(Node):
         self.create_subscription(Bool,'/pallet/load_detected',lambda m:self.receive('load',m),10)
         # Costmap chỉ dùng để kiểm tra trước vùng quét khi quay tại chỗ ở NAV_DROP.
         self.create_subscription(OccupancyGrid,'/global_costmap/costmap',lambda m:self.receive('costmap',m),latched)
+        # Chẩn đoán lỗi Nav2: local costmap (khung odom, controller/Spin kiểm va chạm trên đó)
+        # và các dòng WARN/ERROR của Nav2 trên /rosout.
+        self.create_subscription(OccupancyGrid,'/local_costmap/costmap',lambda m:self.receive('local_costmap',m),latched)
+        self.nav2_log=deque(maxlen=300);self.last_failure_detail=''
+        self.create_subscription(Log,'/rosout',self.rosout,QoSProfile(depth=300))
         # Bước 3 né vật: danh sách vật tĩnh/động và giới hạn tốc độ Nav2 (controller_server).
         self.create_subscription(String,'/obstacles/tracks',lambda m:self.receive('obstacles',m),10)
         self.speed_limit_pub=self.create_publisher(SpeedLimit,'/speed_limit',10)
@@ -275,6 +359,65 @@ class TaskManager(Node):
         self.create_timer(.02,self.tick,clock=rclpy.clock.Clock())
 
     def receive(self,key,msg):self.data[key]=msg;self.stamps[key]=time.monotonic()
+    def rosout(self,m):
+        # Log.WARN trong Python là bytes (b'\x1e', kiểu "byte" trong .msg), còn m.level là int:
+        # so sánh trực tiếp ném TypeError và làm chết node (09/11/2026 01:32). Dùng số 30.
+        if m.level>=30 and m.name.split('.')[0] in NAV2_LOGGERS:
+            self.nav2_log.append((time.monotonic(),m.name,m.msg))
+    def nav2_reason(self,since):
+        # Dòng cụ thể mới nhất kể từ lúc gửi goal; bỏ các dòng chung chung (patience, Aborting).
+        for stamp,name,text in reversed(self.nav2_log):
+            if stamp<since:break
+            for pattern,key,meaning in NAV2_REASONS:
+                if pattern in text:return key,meaning,'%s: %s'%(name,text)
+        return None
+    def blocker_report(self):
+        # Kiểm lại footprint hiện tại (có/không tải) trên local costmap (khung odom) tại chỗ,
+        # khi tiến/lùi 0,45 m và khi quay trái/phải tới 180°; báo ô chặn đầu tiên theo khung xe.
+        loaded=getattr(self,'footprint_loaded',self.load_required)
+        try:
+            if self.data.get('local_costmap') is not None and self.fresh('local_costmap',3.):
+                cm=self.data['local_costmap'];source='local'
+                t=self.tf.lookup_transform('odom','base_link',rclpy.time.Time()).transform
+                x,y,a=t.translation.x,t.translation.y,yaw(t.rotation)
+            elif self.data.get('costmap') is not None and self.fresh('costmap',3.):
+                cm=self.data['costmap'];source='global';x,y,a=self.current_map_pose()
+            else:return 'khong co costmap moi de xac dinh vat chan'
+        except Exception as e:return 'khong doc duoc TF de xac dinh vat chan (%s)'%e
+        frame=cm.header.frame_id or source
+        def where(b):
+            bx,by,cost,part=b;dx,dy=bx-x,by-y
+            u=dx*math.cos(a)+dy*math.sin(a);v=-dx*math.sin(a)+dy*math.cos(a)
+            return 'o (%.2f, %.2f) %s cost %s [%s footprint], %s %.2f m, %s %.2f m so voi tam xe'%(
+                bx,by,frame,cost,part,'truoc' if u>=0 else 'sau',abs(u),'trai' if v>=0 else 'phai',abs(v))
+        parts=[]
+        b=self.footprint_blocker(cm,(x,y,a),loaded)
+        parts.append('dung yen: '+(where(b) if b else 'trong'))
+        for name,sign in (('tien',1.),('lui',-1.)):
+            hit=None
+            for i in range(1,10):
+                d=sign*.05*i;b=self.footprint_blocker(cm,(x+d*math.cos(a),y+d*math.sin(a),a),loaded)
+                if b:hit=(abs(d),b);break
+            parts.append('%s 0,45 m: %s'%(name,('chan sau %.2f m, '%hit[0])+where(hit[1]) if hit else 'trong'))
+        for name,sign in (('quay trai',1.),('quay phai',-1.)):
+            hit=None
+            for k in range(1,19):
+                b=self.footprint_blocker(cm,(x,y,a+sign*math.radians(10*k)),loaded)
+                if b:hit=(10*k,b);break
+            parts.append('%s: %s'%(name,('chan o %d do, '%hit[0])+where(hit[1]) if hit else 'trong toi 180 do'))
+        return 'footprint %s tren %s costmap -> %s'%('CO TAI' if loaded else 'khong tai',source,'; '.join(parts))
+    async def nav2_failure(self,kind,status,since):
+        # Mã lỗi cụ thể ACTION_FAILED_<status>_<LY_DO>; vẫn bắt đầu bằng ACTION_FAILED_ nên mọi
+        # nhánh thử lại/giao ALIGN dùng startswith('ACTION_FAILED_') giữ nguyên hành vi.
+        await self.pause(.3,False)  # /rosout có thể tới sau kết quả action
+        found=self.nav2_reason(since)
+        key,meaning,raw=found or ('UNKNOWN','Nav2 khong ghi ly do (xem log controller/behavior/planner)','')
+        detail='%s %s (status %s): %s'%(kind,GOAL_STATUS.get(status,'?'),status,meaning)
+        if raw:detail+=' [%s]'%raw
+        if key in NAV2_BLOCK_KEYS:detail+=' | '+self.blocker_report()
+        self.last_failure_detail=detail
+        self.get_logger().error('NAV2_FAILURE %s'%detail)
+        return 'ACTION_FAILED_%s_%s'%(status,key)
     def contacts(self,msg):
         self.receive('contacts',msg)
         self.contact_messages+=1
@@ -368,13 +511,22 @@ class TaskManager(Node):
     def check(self):
         if self.stop_requested or (self.mission_goal and self.mission_goal.is_cancel_requested):raise MissionError('CANCELED')
         if time.monotonic()>self.deadline:raise MissionError('MISSION_TIMEOUT')
+        # hold = (mã lỗi, lý do) của sự cố TẠM THỜI: pause() đứng yên chờ hết thay vì hủy
+        # (persistent_recovery). None = không có gì phải chờ.
+        hold=None
         if self.ready():self.not_ready_since=None
         else:
             now=time.monotonic()
             if self.not_ready_since is None:self.not_ready_since=now
             if now-self.not_ready_since>=getattr(self,'ready_grace',0.):
-                self.get_logger().error('Not ready for %.2f s: %s'%(now-self.not_ready_since,self.not_ready_reason()))
-                raise MissionError('FEEDBACK_OR_NAVIGATION_FAULT')
+                # E-stop và lỗi càng nâng là lỗi chốt (cần người xử lý): vẫn hủy ngay. Dữ liệu
+                # cũ qua Wi-Fi hay /navigation/ready tụt một nhịp thì tự hết, chỉ cần chờ.
+                hard=self.data.get('estop',Bool()).data or ('lift' in self.data and bool(self.data['lift'].fault_code))
+                if getattr(self,'persistent_recovery',False) and not hard:
+                    hold=('FEEDBACK_OR_NAVIGATION_FAULT',self.not_ready_reason())
+                else:
+                    self.get_logger().error('Not ready for %.2f s: %s'%(now-self.not_ready_since,self.not_ready_reason()))
+                    raise MissionError('FEEDBACK_OR_NAVIGATION_FAULT')
         # Kiểm tra ở CHECK_READY và cả giữa mission (vd. mở arrow_teleop, nó tự xin
         # chế độ thủ công). Topic latched: chưa có tin = gate chưa chạy/khác domain.
         if getattr(self,'require_gate_autonomous',False) and not ('gate' in self.data and self.data['gate'].data):
@@ -389,14 +541,40 @@ class TaskManager(Node):
             tripped=[name for name,bad in (('moving',lift.moving),('inhibited',lift.inhibited),
                 ('not_homed',not lift.homed),
                 ('height',lift.height+lift.home_offset>getattr(self,'carry_limit',.02))) if bad]
-            if tripped:
+            if tripped==['inhibited'] and getattr(self,'persistent_recovery',False):
+                # Chỉ bridge/MCU DISARMED (log 13/11: mcu=DISARMED rồi ACTIVE lại sau ~0,1 s,
+                # auto_rearm): càng vẫn thấp, đã home, không chạy -> chờ arm lại, không hủy.
+                hold=hold or ('LIFT_INTERLOCK_CHANGED','bridge/MCU disarmed (inhibited), waiting for re-arm')
+            elif tripped:
                 self.get_logger().error('%s: lift interlock [%s]; height=%.4f offset=%.4f limit=%.3f state=%s fault=%s'%(
                     self.state,','.join(tripped),lift.height,lift.home_offset,
                     getattr(self,'carry_limit',.02),lift.state,lift.fault_code or 'none'))
                 raise MissionError('LIFT_INTERLOCK_CHANGED')
+        return hold
     async def pause(self,seconds=.05,check=True):
         f=Future();self.sleepers.append((time.monotonic()+seconds,f));await f
-        if check:self.check()
+        if not check:return
+        hold=self.check()
+        while hold is not None:
+            # Sự cố tạm thời: giữ lệnh docking = 0 và chờ. Nav2 (nếu đang bám đường) tự dừng khi
+            # mất TF/scan và navigation_guard cắt lệnh, nên không cần hủy goal ở đây. Quá
+            # hold_timeout giây liên tục thì coi là mất hẳn và hủy với mã cũ.
+            now=time.monotonic()
+            if self.hold_since is None:
+                self.hold_since=now;self.hold_log=0.
+                self.get_logger().warning('%s: holding still, %s'%(self.state,hold[1]))
+            if now-self.hold_since>self.hold_timeout:
+                self.get_logger().error('%s: still not ready after %.1f s hold: %s'%(self.state,now-self.hold_since,hold[1]))
+                self.hold_since=None
+                raise MissionError(hold[0])
+            if now-self.hold_log>2.:
+                self.hold_log=now;self.get_logger().info('%s: waiting %.1f/%.0f s (%s)'%(self.state,now-self.hold_since,self.hold_timeout,hold[1]))
+            self.command()
+            f=Future();self.sleepers.append((time.monotonic()+.1,f));await f
+            hold=self.check()
+        if self.hold_since is not None:
+            self.get_logger().info('%s: recovered after %.1f s, continuing'%(self.state,time.monotonic()-self.hold_since))
+            self.hold_since=None
     async def wait(self,future,timeout):
         end=time.monotonic()+timeout
         while not future.done():
@@ -430,6 +608,7 @@ class TaskManager(Node):
         await self.pause(.3)
     async def action(self,client,goal,timeout):
         if not client.server_is_ready():raise MissionError('ACTION_SERVER_UNAVAILABLE')
+        sent=time.monotonic()
         pending=client.send_goal_async(goal)
         # Retain handle even if cancel arrives while goal acknowledgement is pending.
         owner=self.mission_goal
@@ -446,10 +625,14 @@ class TaskManager(Node):
         result=await self.wait(h.get_result_async(),timeout)
         self.client_goal=None
         if result.status!=4 or (hasattr(result.result,'success') and not result.result.success):
+            # Planner (gọi hàng chục lần khi lập đường) và nâng giữ mã cũ, không log dài.
+            names={id(self.follow):'FollowPath',id(self.spin_action):'Spin',id(self.nav):'NavigateToPose'}
+            if id(client) in names and not hasattr(result.result,'code'):
+                raise MissionError(await self.nav2_failure(names[id(client)],result.status,sent))
             raise MissionError('ACTION_FAILED_'+str(getattr(result.result,'code',result.status)))
         return result.result
     async def nav_to(self,pose,state):
-        self.stage(state)
+        self.stage(state);self.escaped_states=set()
         # Stop/preempt any external RViz goal while the docking source is held at
         # zero. Do not enable Nav2 with an old goal during a source transition.
         await self.select(True)
@@ -462,24 +645,22 @@ class TaskManager(Node):
                 start=self.current_map_pose()
                 if state=='NAV_DROP':
                     if not getattr(self,'require_drop_preflight',True):await self.clear_carried_pallet_marks()
-                    segment=await self.compute_drop_segment(start,pose)
+                    segment=await self.retry_no_path(state,lambda:self.drop_segment_with_recovery(self.current_map_pose(),pose))
+                    if 'pre_backoff' in segment:segment=await self.drop_backoff(segment,pose)
+                    # Quay trước (nếu cần) rồi lập lại từ pose thật; bị chặn thì lùi ra/lập lại
+                    # (drop_pre_rotation). Kết quả có thể là pivot nên xét pivot SAU bước này.
+                    if 'pre_rotation' in segment:segment=await self.drop_pre_rotation(segment,pose)
                     if segment.get('kind')=='pivot':
                         self.dynamic_segments[state]=segment;await self.start_pivot(state,pose,segment)
                         segment=self.dynamic_segments[state]
-                    elif 'pre_rotation' in segment:
-                        await self.rotate_in_place(segment['pre_rotation'],'ROTATE_DROP')
-                        # Lập lại từ pose thật sau khi quay; không bám đường tính
-                        # cho góc lý tưởng nếu Spin dừng lệch vài độ.
-                        self.stage(state);start=self.current_map_pose()
-                        segment=await self.compute_dynamic_segment(start,pose,state)
                     self.dynamic_segments[state]=segment
                 else:
                     pivot=self.pivot_segment(start,pose,state,self.load_required) if getattr(self,'pivot_paths',False) else None
                     if pivot is not None:
                         self.dynamic_segments[state]=pivot;await self.start_pivot(state,pose,pivot)
                     elif state=='REFINE_PICK' and getattr(self,'nav_pick_curved',False):
-                        self.dynamic_segments[state]=await self.refine_segment(start,pose)
-                    else:self.dynamic_segments[state]=await self.compute_dynamic_segment(start,pose,state)
+                        self.dynamic_segments[state]=await self.retry_no_path(state,lambda:self.refine_segment(self.current_map_pose(),pose))
+                    else:self.dynamic_segments[state]=await self.retry_no_path(state,lambda:self.compute_dynamic_segment(self.current_map_pose(),pose,state))
                 self.publish_dynamic_route()
             if state=='NAV_PICK':await self.pick_maneuver()
             if getattr(self,'replan_on_block',False):
@@ -552,6 +733,18 @@ class TaskManager(Node):
                 self.corrected_pose.publish(self.map_pose(moved))
         end=self.dynamic_pick['approach'] if state in ('NAV_PICK','RETURN_HOME') else pose
         pivot=self.pivot_segment(current,end,state,self.load_required)
+        # 12/11/2026 (người dùng yêu cầu): log 22:26, xe vừa thả pallet đứng kẹp giữa pallet vừa
+        # thả và vật phía sau (trước/sau chỉ còn 0,15 m), không quay tại chỗ được nên rơi xuống
+        # đường cong; MPPI cố quay -> "Failed to make progress" 4 lần -> ACTION_FAILED_6_NO_PROGRESS.
+        # Không pivot được ngay thì nhích ra chỗ trống (tiến/lùi, quay nhẹ) rồi pivot, MỘT lần
+        # mỗi đoạn (escaped_states xóa ở nav_to) để không đi tới đi lui mãi.
+        escaped=getattr(self,'escaped_states',set())
+        if (pivot is None and getattr(self,'pivot_paths',False) and state in ('NAV_PICK','NAV_DROP','RETURN_HOME')
+                and state not in escaped):
+            escaped.add(state);self.escaped_states=escaped
+            if await self.escape_to_pivot(state,end,self.load_required):
+                current=self.current_map_pose()
+                pivot=self.pivot_segment(current,end,state,self.load_required)
         if pivot is not None:
             self.dynamic_segments[state]=pivot;self.stage(state)
             await self.start_pivot(state,end,pivot);return False
@@ -561,9 +754,11 @@ class TaskManager(Node):
             if segment is None:raise MissionError('NO_VALID_PATH_NAV_PICK')
         elif state=='NAV_DROP':
             segment=await self.compute_drop_segment(current,pose)
-            if 'pre_rotation' in segment:
-                await self.rotate_in_place(segment['pre_rotation'],'ROTATE_DROP')
-                self.stage(state);segment=await self.compute_dynamic_segment(self.current_map_pose(),pose,state)
+            if 'pre_backoff' in segment:segment=await self.drop_backoff(segment,pose)
+            if 'pre_rotation' in segment:segment=await self.drop_pre_rotation(segment,pose)
+            if segment.get('kind')=='pivot':
+                self.dynamic_segments[state]=segment;self.stage(state)
+                await self.start_pivot(state,pose,segment);return False
         elif state=='RETURN_HOME':
             segment=dict(await self.pick_segment_from(current,self.dynamic_pick),stage='RETURN_HOME')
         else:segment=await self.compute_dynamic_segment(current,pose,state)
@@ -583,7 +778,42 @@ class TaskManager(Node):
              (xmax,halfwidth),(self.g['footprint_xmin'],halfwidth)]])
         for publisher in self.footprints:publisher.publish(polygon)
         await self.pause(.3)
-    async def prepare_route_path(self,state):
+    async def retry_no_path(self,state,make):
+        # make(): tạo coroutine lập đoạn đường (lấy pose THẬT mỗi lần gọi). persistent_recovery:
+        # NO_VALID_PATH_* (planner chưa tìm được đường: vật/người chắn, vết ảo trên costmap) thì
+        # đứng yên chờ, xóa costmap cho vật đã đi khỏi biến mất, rồi lập lại tới hết
+        # recovery_timeout, thay vì FAULT ngay ở lần đầu.
+        start=time.monotonic();tries=0
+        while True:
+            try:return await make()
+            except MissionError as error:
+                if not (getattr(self,'persistent_recovery',False) and str(error).startswith('NO_VALID_PATH_')):raise
+                tries+=1
+                if time.monotonic()-start>self.recovery_timeout:
+                    self.get_logger().error('%s: %s for %.0f s (%d tries); giving up'%(state,error,time.monotonic()-start,tries))
+                    raise
+                self.stage(state)
+                self.get_logger().warning('%s: %s; waiting %.1f s, clearing costmaps and replanning (try %d, %.0f/%.0f s)'%(
+                    state,error,max(1.,self.replan_wait),tries,time.monotonic()-start,self.recovery_timeout))
+                await self.select(True);self.command()
+                await self.pause(max(1.,self.replan_wait))
+                await self.clear_carried_pallet_marks()
+    def clear_prefix(self,poses,loaded,margin=.35):
+        # Đoạn đầu còn trống của đường cũ (PoseStamped), dừng trước ô chặn đầu tiên margin m.
+        # [] = không có costmap mới hoặc đường không bị chặn (người gọi tự xử lý).
+        cm=self.data.get('costmap')
+        if cm is None or not self.fresh('costmap',3.) or len(poses)<2:return []
+        stop=None
+        for i,p in enumerate(poses):
+            q=p.pose.position
+            if self.footprint_blocker(cm,(q.x,q.y,yaw(p.pose.orientation)),loaded) is not None:stop=i;break
+        if stop is None:return []
+        back=0.;j=stop
+        while j>0 and back<margin:
+            a,b=poses[j].pose.position,poses[j-1].pose.position
+            back+=math.hypot(a.x-b.x,a.y-b.y);j-=1
+        return poses[:j+1]
+    async def prepare_route_path(self,state,validate=True):
         await TaskManager.update_footprint(self)
         segment=next((s for s in self.route_segments if s['stage']==state),None)
         if segment is None:raise MissionError('PLANNED_SEGMENT_MISSING' if getattr(self,'dynamic',False) else 'APPROVED_SEGMENT_MISSING')
@@ -600,6 +830,8 @@ class TaskManager(Node):
         # Preserve original vertices/tangents: never invent a cusp by anchoring
         # the first vertex to a slightly off-path localization estimate.
         path.poses=path.poses[closest:]
+        # validate=False: lấy đường cũ (đã biết bị chặn) để đi nốt phần đầu còn trống.
+        if not validate:return path
         if not self.path_valid.service_is_ready():raise MissionError('PATH_VALIDATION_UNAVAILABLE')
         if not await self.path_valid_now(state,path,[transform.translation.x,transform.translation.y]):
             raise MissionError('PLANNED_ROUTE_BLOCKED' if self.dynamic else 'APPROVED_ROUTE_BLOCKED')
@@ -623,8 +855,14 @@ class TaskManager(Node):
                     mx,my=int((p.pose.position.x-ox)/res),int((p.pose.position.y-oy)/res)
                     c=cm.data[my*info.width+mx] if 0<=mx<info.width and 0<=my<info.height else -1
                     if not 0<=c<99:bad=(p.pose.position.x,p.pose.position.y,c);break
-            self.get_logger().warning('%s: IsPathValid rejected path%s'%(
-                state,' at (%.2f, %.2f) cost %d'%bad if bad else ''))
+            # 12/11/2026: bản sao costmap của node có thể chưa có vật mới (log 18:50 không ra ô nào).
+            # Nav2 Humble trả luôn chỉ số pose bị loại: ghi tọa độ do chính planner_server thấy.
+            idx=list(getattr(valid,'invalid_pose_indices',[]) or [])
+            nav=['(%.2f, %.2f)'%(check.poses[i].pose.position.x,check.poses[i].pose.position.y)
+                 for i in idx[:3] if 0<=i<len(check.poses)]
+            self.get_logger().warning('%s: IsPathValid rejected path%s%s'%(
+                state,' at (%.2f, %.2f) cost %d'%bad if bad else '',
+                '; Nav2 invalid poses %d: %s'%(len(idx),', '.join(nav)) if nav else ''))
         return valid.is_valid
     def route_checker(self,state):
         if self.dynamic and state=='NAV_PICK':return 'pickup_goal_checker'
@@ -711,12 +949,13 @@ class TaskManager(Node):
             'drive away from the wall a few cm or relocalize (2D Pose Estimate)'%(
             'loaded' if loaded else 'unloaded',where,x,y,value,start[0],start[1],math.degrees(start[2])))
         return False
-    def pivot_segment(self,start,end,state,loaded):
+    def pivot_segment(self,start,end,state,loaded,quiet=False):
         # Xe skid-steer quay tại chỗ được: QUAY hướng về đích -> ĐI THẲNG -> QUAY đúng hướng đích.
         # Planner Reeds-Shepp (ô tô) trong phòng hẹp hay lùi vào chỗ chật rồi kẹt khi quay
         # ở điểm đảo chiều (31/10/2026: đích ngay trước mặt 0,74 m mà vẫn lùi vào hành lang,
         # "endpoint heading recovery footprint collision"). Kiểm costmap cả vùng quét hai lần
         # quay (rotation_clear) và đoạn thẳng (footprint_path_clear). None = không dùng được.
+        if state=='RETURN_HOME' and not getattr(self,'return_home_pivot',True):return None
         dx,dy=end[0]-start[0],end[1]-start[1];d=math.hypot(dx,dy)
         if not .10<=d<=2.5:return None
         options=[]
@@ -734,7 +973,7 @@ class TaskManager(Node):
             line=straight_samples([start[0],start[1],h],[end[0],end[1],h])
             if not self.footprint_path_clear(line,loaded):continue
             if abs(d2)>.06 and not self.rotation_clear(end[0],end[1],h,d2,loaded):continue
-            self.get_logger().info('%s: pivot path (rotate %+.0f deg, %s %.2f m, rotate %+.0f deg)'%(
+            if not quiet:self.get_logger().info('%s: pivot path (rotate %+.0f deg, %s %.2f m, rotate %+.0f deg)'%(
                 state,math.degrees(d1),'reverse' if reverse else 'forward',d,math.degrees(d2)))
             return dict(stage=state,kind='pivot',collision_checked=True,reverse=reverse,travel_yaw=h,via=None,
                         pivot_pre=d1,pivot_post=d2,end=list(end),poses=line,statistics=path_statistics(line))
@@ -757,7 +996,7 @@ class TaskManager(Node):
             line=straight_samples([start[0],start[1],h],[P[0],P[1],h])
             if not self.footprint_path_clear(line,loaded):continue
             if abs(dm)>.06 and not self.rotation_clear(P[0],P[1],h,dm,loaded):continue
-            self.get_logger().info('%s: two-leg pivot (rotate %+.0f deg, %s %.2f m, rotate %+.0f deg, forward %.2f m)'%(
+            if not quiet:self.get_logger().info('%s: two-leg pivot (rotate %+.0f deg, %s %.2f m, rotate %+.0f deg, forward %.2f m)'%(
                 state,math.degrees(d1),'reverse' if reverse else 'forward',dp,math.degrees(dm),L))
             poses=line+final[1:]
             return dict(stage=state,kind='pivot',collision_checked=True,reverse=reverse,travel_yaw=h,via=P,
@@ -883,11 +1122,18 @@ class TaskManager(Node):
         await self.select(False)
         if not self.follow.server_is_ready():raise MissionError('ACTION_SERVER_UNAVAILABLE')
         goal=FollowPath.Goal(path=path,controller_id='FollowPath',goal_checker_id=self.route_checker(state))
+        sent=time.monotonic()
         h=await self.wait(self.follow.send_goal_async(goal),5.)
         if not h.accepted:raise MissionError('ACTION_REJECTED')
         # Giữ handle: check() ném lỗi giữa chừng thì nhánh FAULT tự hủy goal này.
         self.client_goal=h;result=h.get_result_async()
         end=time.monotonic()+120.;next_check=0.;since=None;idx=0;loaded=self.load_required
+        # Dung sai vị trí = xy của goal checker đang dùng (nav2: general 0,035; navigation.launch:
+        # pickup 0,06, drop 0,08). 0 = không phải đoạn pivot, để Nav2 tự kết thúc như cũ.
+        pivot_tol=0.
+        if self.dynamic and self.dynamic_segments.get(state,{}).get('kind')=='pivot' and path.poses:
+            pivot_tol={'pickup_goal_checker':.06,'drop_goal_checker':.08}.get(self.route_checker(state),.035)
+            tail=path.poses[-1].pose.position
         while not result.done():
             await self.pause(.05)
             now=time.monotonic()
@@ -903,6 +1149,21 @@ class TaskManager(Node):
                 self.client_goal=None
                 await self.select(True);await self.stationary()
                 return 'pallet_seen'
+            # 12/11/2026 (người dùng yêu cầu): đoạn THẲNG của pivot chỉ cần tới đúng ĐIỂM; hướng do
+            # finish_pivot/start_pivot quay bằng Spin ngay sau đó. Để MPPI tự về đích thì khi lệch
+            # hướng đoạn thẳng > 0,08 rad nó phanh rồi quay sửa (endpoint heading recovery) về hướng
+            # đoạn thẳng, rồi Spin lại quay sang hướng ô: log 12/11 17:34 quay phải 5° rồi trái 29°.
+            # Vào trong dung sai vị trí của goal checker thì tự hủy FollowPath, coi như tới.
+            if pivot_tol>0.:
+                try:cur=self.current_map_pose()
+                except Exception:cur=None
+                if cur is not None and math.hypot(cur[0]-tail.x,cur[1]-tail.y)<pivot_tol:
+                    self.get_logger().info('%s: pivot leg end reached within %.3f m; Spin handles heading'%(state,pivot_tol))
+                    try:await self.wait(h.cancel_goal_async(),3.)
+                    except MissionError:pass
+                    self.client_goal=None
+                    await self.select(True);await self.stationary()
+                    return 'done'
             if now<next_check:continue
             next_check=now+.5
             idx=self.progress_index(path.poses,idx)
@@ -944,13 +1205,13 @@ class TaskManager(Node):
         self.client_goal=None;r=result.result()
         if r.status==4:
             await self.select(True);await self.stationary();return 'done'
-        self.last_follow_error='ACTION_FAILED_'+str(getattr(r.result,'code',r.status))
+        self.last_follow_error=await self.nav2_failure('FollowPath(%s)'%state,r.status,sent)
         return 'failed'
     async def follow_monitored(self,state,replan,handover=None):
         # replan(current): lập đoạn mới cho state vào dynamic_segments + publish_dynamic_route;
         # ném NO_VALID_PATH_* nếu chưa có đường (giữ đường cũ, chờ rồi thử lại).
         # handover(current): True = giao cho bước sau (vd. ALIGN LiDAR khi đã đủ gần pallet).
-        events=0;error='ROUTE_BLOCKED_'+state
+        events=0;error='ROUTE_BLOCKED_'+state;started=time.monotonic();no_path=False
         while True:
             self.last_block_kind=None
             try:path=await self.prepare_route_path(state)
@@ -985,16 +1246,24 @@ class TaskManager(Node):
             # replan_wait trước (Nav2 không cho biết lý do hủy, chờ cả khi không phải vật cản).
             events+=1
             if outcome=='failed':error=getattr(self,'last_follow_error','ACTION_FAILED')
-            if events>self.replan_attempts:
-                self.get_logger().error('%s: gave up after %d blocked/failed attempts'%(state,events-1))
+            # persistent_recovery: giới hạn theo THỜI GIAN (recovery_timeout) thay cho số lần;
+            # không còn hủy chỉ vì 3 lần chặn liên tiếp khi xe vẫn đang tìm được cách đi tiếp.
+            persistent=getattr(self,'persistent_recovery',False)
+            if (persistent and time.monotonic()-started>self.recovery_timeout) or (not persistent and events>self.replan_attempts):
+                self.get_logger().error('%s: gave up after %d blocked/failed attempts (%.0f s)'%(
+                    state,events-1,time.monotonic()-started))
                 raise MissionError(error if outcome=='failed' else 'ROUTE_BLOCKED_'+state)
             # Chờ trước: người đi ngang thì costmap tự xóa và đi tiếp đường cũ, không vòng.
             # Bước 3: tracker xác nhận vật TĨNH thì không chờ, chỉ để costmap cập nhật 0,3 s.
             wait=.3 if outcome=='blocked' and self.last_block_kind=='static' else self.replan_wait
+            # Lần lập trước chưa ra đường: chờ ít nhất 1 s, không gọi planner dồn dập.
+            if no_path:wait=max(wait,1.)
             if wait<self.replan_wait:self.log_avoidance(state,'static','detour now')
-            self.get_logger().warning('%s %s; waiting %.1f s before replanning (%d/%d)'%(
-                state,outcome,wait,events,self.replan_attempts))
+            self.get_logger().warning('%s %s; waiting %.1f s before replanning (%d/%s)'%(
+                state,outcome,wait,events,'%.0f s'%self.recovery_timeout if persistent else self.replan_attempts))
             await self.pause(wait)
+            # Mỗi 3 lần liền không có đường: xóa costmap để vết người/vật đã đi khỏi biến mất.
+            if persistent and no_path and events%3==0:await self.clear_carried_pallet_marks()
             current=self.current_map_pose()
             if path is not None and outcome=='blocked':
                 rest=path.poses[self.progress_index(path.poses,0)+1:]
@@ -1004,11 +1273,37 @@ class TaskManager(Node):
                 self.get_logger().warning('%s %s within LiDAR alignment reach; ALIGN takes over'%(state,outcome));return
             try:
                 if await replan(current):return
+                no_path=False
                 self.get_logger().warning('%s: replanned from current pose (%s)'%(
                     state,'around costmap obstacle' if outcome=='blocked' else 'after Nav2 abort'))
             except MissionError as e:
-                if not str(e).startswith('NO_VALID_PATH_'):raise
+                # persistent_recovery: Spin/đi thẳng trong lúc lập lại (pivot, nhích ra) bị Nav2 hủy
+                # cũng chỉ là "chưa đi được", thử lại vòng sau thay vì hủy nhiệm vụ.
+                if not (str(e).startswith('NO_VALID_PATH_') or (persistent and str(e).startswith('ACTION_FAILED_'))):raise
+                no_path=True
+                await self.select(True);await self.stationary();self.stage(state)
                 self.get_logger().warning('%s: no detour yet (%s); keep waiting'%(state,e))
+                # 13/11/2026 (người dùng yêu cầu): chưa có đường vòng thì không đứng im chờ mãi: đi
+                # theo ĐƯỜNG CŨ tới trước chỗ bị chặn ~0,35 m (phần còn trống), rồi lập lại từ đó
+                # (tới gần, LiDAR/costmap thấy rõ khe hở hơn). Đoạn trống < 0,15 m thì bỏ qua.
+                if persistent and outcome=='blocked':
+                    await self.advance_on_clear_prefix(state,path)
+                    if getattr(self,'pallet_seen',None) is not None and self.via_x(state):return
+    async def advance_on_clear_prefix(self,state,path):
+        if path is None:
+            try:path=await self.prepare_route_path(state,validate=False)
+            except MissionError:return False
+        rest=path.poses[self.progress_index(path.poses,0):]
+        prefix=self.clear_prefix(rest,self.load_required)
+        length=sum(math.hypot(prefix[i].pose.position.x-prefix[i-1].pose.position.x,
+                              prefix[i].pose.position.y-prefix[i-1].pose.position.y) for i in range(1,len(prefix)))
+        if length<.15:return False
+        partial=NavPath();partial.header=path.header;partial.poses=prefix
+        self.get_logger().warning('%s: following the clear %.2f m of the old route up to the blockage, then replanning'%(state,length))
+        outcome=await self.drive_monitored(state,partial)
+        await self.select(True);await self.stationary();self.stage(state)
+        self.get_logger().info('%s: partial advance ended (%s)'%(state,outcome))
+        return outcome in ('done','pallet_seen')
     def current_map_pose(self):
         t=self.tf.lookup_transform('map','base_link',rclpy.time.Time()).transform
         return [t.translation.x,t.translation.y,yaw(t.rotation)]
@@ -1028,6 +1323,12 @@ class TaskManager(Node):
                 except MissionError as error:
                     if str(error)!='NO_VALID_PATH_'+state:raise
             planners=DYNAMIC_PLANNERS
+            if state=='REFINE_PICK' and getattr(self,'refine_short_terminal',False):
+                try:return await self.compute_dynamic_segment(start,end,state,planners)
+                except MissionError as error:
+                    if str(error)!='NO_VALID_PATH_'+state:raise
+                self.get_logger().warning('REFINE_PICK: long straight approach (0.9-1.5 m) blocked; trying short 0.7/0.5 m')
+                planners=('Pallet07','Pallet05')
         candidates=[]
         for planner in planners:
             goal=ComputePathToPose.Goal(start=self.map_pose(start),goal=self.map_pose(end),use_start=True,planner_id=planner)
@@ -1040,7 +1341,10 @@ class TaskManager(Node):
             points=[[p.pose.position.x,p.pose.position.y,yaw(p.pose.orientation)] for p in result.path.poses]
             if len(points)<2 or any(not all(math.isfinite(v) for v in p) for p in points):continue
             if math.hypot(points[-1][0]-end[0],points[-1][1]-end[1])>.06 or abs(wrap(points[-1][2]-end[2]))>.06:continue
-            if state=='NAV_PICK' and self.path_valid.service_is_ready():
+            # 12/11/2026: REFINE_PICK cũng lọc như NAV_PICK. Log 18:47 và 18:50: PalletX (thử trước)
+            # cho đường đi sát chai nước, IsPathValid từ chối 4 lần liền, mỗi lần lập lại vẫn ra
+            # đúng đường đó nên không bao giờ tới các planner khác -> ROUTE_BLOCKED_REFINE_PICK.
+            if state in ('NAV_PICK','REFINE_PICK','NAV_DROP') and self.path_valid.service_is_ready():
                 # 02/11/2026: PalletX (Smac thuần) cho tâm xe đi qua ô inscribed (99) miễn viền
                 # không chạm lethal, nhưng preflight IsPathValid từ chối đúng đường đó -> lập lại
                 # ra cùng đường -> 3 lần "NAV_PICK blocked" -> ROUTE_BLOCKED_NAV_PICK khi xe
@@ -1083,6 +1387,18 @@ class TaskManager(Node):
         if getattr(self,'pivot_paths',False):
             pivot=self.pivot_segment(start,end,'NAV_DROP',True)
             if pivot is not None:return pivot
+            # 12/11/2026 (người dùng yêu cầu): quay tại chỗ ngay ở ô lấy bị chặn (ô giữa: càng có
+            # tải quét vào pallet ô bên cạnh) thì trước đây rơi xuống đường cong Reeds-Shepp có
+            # điểm đảo chiều; MPPI quay sửa góc ở đó lố ~0,15 rad > dung sai 0,045 -> lắc 2-3 lần
+            # -> "outside approved route corridor"/"Failed to make progress" (log 12/11 17:35).
+            # Thử LÙI THẲNG thêm 0,15-0,60 m ra chỗ trống rồi pivot từ đó; đường cong là phương án cuối.
+            for back in (.15,.30,.45,.60):
+                behind=compose(start,[-back,0.,0.])
+                if not self.footprint_path_clear(straight_samples(start,behind),True):break
+                pivot=self.pivot_segment(behind,end,'NAV_DROP',True)
+                if pivot is not None:
+                    self.get_logger().info('NAV_DROP: back off %.2f m first, then pivot'%back)
+                    return {**pivot,'pre_backoff':back}
         try:return await self.compute_dynamic_segment(start,end,'NAV_DROP')
         except MissionError as error:
             if str(error)!='NO_VALID_PATH_NAV_DROP':raise
@@ -1103,6 +1419,13 @@ class TaskManager(Node):
                 continue
             self.get_logger().info('NAV_DROP needs in-place rotation %+.0f deg before path'%degrees)
             return {**segment,'pre_rotation':delta}
+        # 12/11/2026 (người dùng yêu cầu): phương án cuối là PalletX (Smac Hybrid, đường cong tự do,
+        # không đoạn thẳng cuối) vòng quanh vật như NAV_PICK. Ô đặt chỉ cần dung sai 8 cm nên
+        # không bắt buộc vào thẳng. Ứng viên đã lọc bằng IsPathValid trong compute_dynamic_segment.
+        if getattr(self,'drop_short_terminal',False):
+            segment=await self.compute_dynamic_segment(start,end,'NAV_DROP',('PalletX',))
+            self.get_logger().warning('NAV_DROP uses free curved path (PalletX) around obstacles')
+            return segment
         raise MissionError('NO_VALID_PATH_NAV_DROP')
     async def clear_carried_pallet_marks(self):
         # Pallet đang chở bị scan_relay lọc (NaN) nên tia không xóa được vết pallet
@@ -1112,7 +1435,134 @@ class TaskManager(Node):
         for client in self.clear_costmaps:
             if client.service_is_ready():await self.wait(client.call_async(ClearEntireCostmap.Request()),5.)
         await self.pause(1.2)
-    async def rotate_in_place(self,delta,state):
+    async def drop_segment_with_recovery(self,start,pose):
+        # 12/11/2026 (người dùng yêu cầu): log 19:17, chai nước cách xe 0,5 m sau RETREAT_PICK chắn
+        # cả đường thẳng, vòng quay tại chỗ (góc xa khung có tải quét r~0,57 m) và đường lùi ->
+        # NO_VALID_PATH_NAV_DROP và FAULT ngay. Giờ: lần 1 hỏng thì nhích ra chỗ trống (drop_escape);
+        # vẫn hỏng thì chờ replan_wait, xóa costmap (vật động/vết ảo) rồi thử lại; tối đa 3 lần.
+        for attempt in range(3):
+            try:return await self.compute_drop_segment(start,pose)
+            except MissionError as error:
+                if str(error)!='NO_VALID_PATH_NAV_DROP' or attempt==2 or not getattr(self,'replan_on_block',False):raise
+            self.stage('NAV_DROP')
+            if attempt==0 and await self.drop_escape(pose):
+                start=self.current_map_pose();continue
+            self.get_logger().warning('NAV_DROP: no path yet; waiting %.1f s and clearing costmaps (%d/2)'%(self.replan_wait,attempt+1))
+            await self.pause(self.replan_wait)
+            await self.clear_carried_pallet_marks()
+            start=self.current_map_pose()
+    async def drop_escape(self,pose):
+        return await self.escape_to_pivot('NAV_DROP',pose,True)
+    async def escape_to_pivot(self,state,pose,loaded):
+        # Nhích tới một chỗ (tiến/lùi 0,15-0,60 m, có thể quay nhẹ ±15/30° trước) mà từ đó có
+        # pivot tới ô đặt. Chỉ dùng kiểm costmap (không gọi planner) nên nhanh. Ưu tiên: quay ít,
+        # quãng ngắn, tiến hơn lùi (vừa lấy hàng xong thì phía trước là ô pallet vừa trống).
+        # Trả True nếu đã di chuyển. Chưa thử trên sàn.
+        try:cur=self.current_map_pose()
+        except Exception:return False
+        best=None
+        for dyaw in (0.,.26,-.26,.52,-.52):
+            if dyaw and not self.rotation_clear(cur[0],cur[1],cur[2],dyaw,loaded):continue
+            h=wrap(cur[2]+dyaw);base=[cur[0],cur[1],h]
+            for sign in (1.,-1.):
+                for dist in (.15,.30,.45,.60):
+                    target=compose(base,[sign*dist,0.,0.])
+                    if not self.footprint_path_clear(straight_samples(base,target),loaded):break
+                    if self.pivot_segment(target,pose,state,loaded,quiet=True) is None:continue
+                    score=abs(dyaw)+dist+(.1 if sign<0 else 0.)
+                    if best is None or score<best[0]:best=(score,dyaw,sign*dist)
+                    break
+        if best is None:
+            self.get_logger().warning('%s: no nearby free spot to escape to (costmap)'%state)
+            return False
+        _,dyaw,dist=best
+        self.get_logger().warning('%s: escaping: rotate %+.0f deg, %s %.2f m, then pivot'%(
+            state,math.degrees(dyaw),'forward' if dist>0 else 'reverse',abs(dist)))
+        await self.update_footprint(loaded)
+        rot='ROTATE_'+state.split('_')[-1]
+        if dyaw:
+            # Spin kiểm va chạm trên local costmap (dày hơn global): bị chặn thì bỏ nhích,
+            # để drop_segment_with_recovery chờ rồi thử lại thay vì FAULT ngay.
+            try:await self.rotate_in_place(dyaw,rot)
+            except MissionError as error:
+                if not str(error).startswith('ACTION_FAILED_'):raise
+                await self.select(True);await self.stationary();self.stage(state)
+                self.get_logger().warning('%s: escape rotation blocked (%s)'%(state,error))
+                return False
+        moved=await self.drive_straight(state,dist)
+        self.stage(state)
+        return moved>.03 or bool(dyaw)
+    async def drop_backoff(self,segment,pose):
+        # Lùi thẳng 'pre_backoff' rồi lập lại NAV_DROP từ pose THẬT (Spin/lùi đều lệch vài cm).
+        # Lùi không đủ (LiDAR thấy vật phía sau) vẫn lập lại từ chỗ đang đứng: compute_drop_segment
+        # tự chọn pivot, lùi tiếp, hoặc đường cong. Chỉ lùi một lần để không lặp vô hạn.
+        moved=await self.drive_back('NAV_DROP',segment['pre_backoff'])
+        self.get_logger().info('NAV_DROP: backed off %.2f m (asked %.2f); replanning pivot'%(moved,segment['pre_backoff']))
+        self.stage('NAV_DROP')
+        current=self.current_map_pose()
+        segment=await self.compute_drop_segment(current,pose)
+        # Vẫn cần lùi nữa (lùi bị LiDAR chặn sớm): không lùi lần hai, dùng đường cong như cũ.
+        if 'pre_backoff' in segment:segment=await self.compute_dynamic_segment(current,pose,'NAV_DROP')
+        if 'pre_rotation' in segment:segment=await self.drop_pre_rotation(segment,pose)
+        return segment
+    async def drop_pre_rotation(self,segment,pose):
+        # 11/11/2026: quay tại chỗ trước NAV_DROP (đang chở). rotate_in_place(escape=True) tự lùi ra
+        # chỗ trống và quay tiếp khi Spin "Collision Ahead". Vẫn bị chặn thì không FAULT ngay: lập
+        # lại NAV_DROP từ pose thật (góc quay khác, pivot hoặc đường cong), tối đa 2 lần. Trả về
+        # đoạn đường đi tới B (không còn pre_rotation; có thể là pivot).
+        for attempt in range(3):
+            try:await self.rotate_in_place(segment['pre_rotation'],'ROTATE_DROP',escape=True)
+            except MissionError as error:
+                if not str(error).startswith('ACTION_FAILED_') or attempt==2:raise
+                await self.select(True);await self.stationary();self.stage('NAV_DROP')
+                self.get_logger().warning('ROTATE_DROP blocked (%s); replanning NAV_DROP from current pose (%d/2)'%(error,attempt+1))
+                segment=await self.compute_drop_segment(self.current_map_pose(),pose)
+                if 'pre_rotation' not in segment:return segment
+                continue
+            # Lập lại từ pose thật sau khi quay; không bám đường tính cho góc lý tưởng.
+            self.stage('NAV_DROP')
+            return await self.compute_dynamic_segment(self.current_map_pose(),pose,'NAV_DROP')
+    async def back_off(self,state,loaded=None):
+        # 11/11/2026: Spin "Collision Ahead" khi đang chở, sát kệ/tường (log 10/11 23:58: trước
+        # còn 0,05 m, quay trái chạm ở 10°, sau lưng trống 0,45 m). Tìm quãng lùi dài nhất còn
+        # trống trên global costmap (footprint đúng tải), rồi lùi chậm có LiDAR canh phía sau như
+        # retreat(). Trả về quãng đã lùi (m), 0 = không lùi được. Chỉ lùi, không tiến: phía trước
+        # thường chính là vật vừa chặn và càng chở hàng che một phần LiDAR.
+        loaded=getattr(self,'footprint_loaded',self.load_required) if loaded is None else loaded
+        try:current=self.current_map_pose()
+        except Exception:return 0.
+        distance=0.
+        for d in (.30,.25,.20,.15,.10):
+            if d>float(self.p.get('spin_escape_distance',.30))+1e-6:continue
+            if self.footprint_path_clear(straight_samples(current,compose(current,[-d,0.,0.])),loaded):
+                distance=d;break
+        if distance<=0.:
+            self.get_logger().warning('%s: no free space behind to back off (costmap)'%state);return 0.
+        self.get_logger().warning('%s: backing off %.2f m to free space before retrying'%(state,distance))
+        return await self.drive_back(state,distance)
+    async def drive_back(self,state,distance):
+        # Lùi thẳng distance (m). Tách từ back_off (12/11/2026) để NAV_DROP dùng lại.
+        return await self.drive_straight(state,-abs(distance))
+    async def drive_straight(self,state,distance):
+        # Đi thẳng distance (m, âm = lùi) theo odom, chậm, giữ hướng lúc bắt đầu. Lùi: LiDAR canh
+        # phía sau (clear_sweep). Tiến: người gọi đã kiểm footprint trên costmap; pallet đang
+        # chở che LiDAR phía trước nên lớp cuối là phanh LiDAR của command_gate trên Pi.
+        # Trả về quãng đã đi (m, luôn >= 0).
+        await self.select(True)
+        sign=1. if distance>0. else -1.;distance=abs(distance)
+        o=self.data['odom'].pose.pose;start=(o.position.x,o.position.y,yaw(o.orientation));end=time.monotonic()+15.
+        moved=0.
+        while time.monotonic()<end:
+            o=self.data['odom'].pose.pose
+            moved=sign*((o.position.x-start[0])*math.cos(start[2])+(o.position.y-start[1])*math.sin(start[2]))
+            if moved>=distance:break
+            if not self.clear_sweep(sign*.04):
+                self.get_logger().warning('%s: back-off stopped by LiDAR after %.2f m'%(state,moved));break
+            self.drive(sign*min(self.p.get('retreat_speed',.045),max(.008,.6*(distance-moved))),0.,clamp(wrap(start[2]-yaw(o.orientation)),.04))
+            await self.pause()
+        self.command();await self.stationary()
+        return max(0.,moved)
+    async def rotate_in_place(self,delta,state,escape=False):
         # Spin của Nav2 tự kiểm tra va chạm footprint (đang là footprint chở
         # hàng) trong lúc quay; nguồn vận tốc chuyển sang Nav2 như ORIENT_PICK.
         # Xe thật (spin_overshoot > 0): Spin chạy trên laptop, odom/lệnh qua Wi-Fi trễ nên lúc
@@ -1129,8 +1579,10 @@ class TaskManager(Node):
             self.get_logger().info('%s: skip Spin %+.2f rad (<= overshoot %.2f + tolerance %.2f)'%(
                 state,float(delta),self.spin_overshoot,tolerance))
             return
-        remaining=float(delta);previous=math.inf
-        for attempt in range(3 if start is not None else 1):
+        # origin luôn đo (cả SIM): khi Spin bị hủy giữa chừng cần biết đã quay được bao nhiêu.
+        origin=self.odom_yaw()
+        remaining=float(delta);previous=math.inf;attempt=0;escapes=0
+        while attempt<(3 if start is not None else 1):
             if attempt and abs(remaining)<=float(self.p.get('spin_tolerance',.06)):break
             # Góc còn thiếu nhỏ hơn độ trôi thì Spin nào cũng lố hơn chính góc đó: chấp nhận, để
             # MPPI/ALIGN tự chỉnh khi tiến. Sai số không giảm sau lượt sửa cũng dừng (không lắc).
@@ -1145,8 +1597,43 @@ class TaskManager(Node):
             # 08/11/2026: 10+|góc|/0,15 -> 4+|góc|/0,1. Góc nhỏ không phải đợi 10 s cố định khi
             # bánh kẹt; góc lớn giữ ~21 s cho 1,7 rad (đo: Spin thật 1,7 rad mất 14 s, ~0,12 rad/s).
             goal=Spin.Goal();goal.target_yaw=float(command);goal.time_allowance.sec=int(4+abs(command)/.1)
-            await self.action(self.spin_action,goal,goal.time_allowance.sec+5.)
+            try:map_before=self.current_map_pose()[2]
+            except Exception:map_before=None
+            try:await self.action(self.spin_action,goal,goal.time_allowance.sec+5.)
+            except MissionError as error:
+                # 09/11/2026: Spin hết giờ 3 lần rồi LiDAR lệch bản đồ trên RViz. Ghi góc đã quay
+                # theo odom (EKF/gyro, Spin dùng góc này) và theo map (AMCL+LiDAR) để biết odom báo
+                # thiếu so với thật (gyro/EKF lỗi) hay xe thật sự quay chậm.
+                odom_now=self.odom_yaw()
+                try:map_now=self.current_map_pose()[2]
+                except Exception:map_now=None
+                self.get_logger().error('%s: Spin %+.2f rad failed (%s); odom turned %s, map/AMCL turned %s'%(
+                    state,command,error,
+                    '%+.2f rad'%wrap(odom_now-before) if odom_now is not None and before is not None else '?',
+                    '%+.2f rad'%wrap(map_now-map_before) if map_now is not None and map_before is not None else '?'))
+                if not str(error).startswith('ACTION_FAILED_'):raise
+                # 11/11/2026 (log 10/11 23:58): cần +0,52 rad, Spin +0,34 bị "Collision Ahead" (kiểm
+                # trước cả phần quay còn lại), nhưng xe trôi tới +0,54 rad = đã đủ góc mà vẫn FAULT.
+                # Đứng yên rồi đo lại theo odom: còn thiếu <= dung sai/độ trôi thì coi như xong.
+                await self.select(True);await self.stationary()
+                now=self.odom_yaw()
+                if origin is None or now is None:raise
+                left=wrap(float(delta)-wrap(now-origin))
+                if abs(left)<=max(tolerance,self.spin_overshoot):
+                    self.get_logger().warning('%s: Spin blocked but already turned enough (remaining %+.2f rad); continuing'%(state,left))
+                    await self.settle_after_spin(state)
+                    return
+                # Còn thiếu nhiều và người gọi cho phép (escape): lùi ra chỗ trống rồi quay tiếp
+                # phần còn lại. Không lùi được hoặc hết lượt thì báo lỗi như cũ để người gọi
+                # lập lại đường từ pose thật.
+                if (not escape or 'COLLISION' not in str(error)
+                        or escapes>=int(self.p.get('spin_escape_attempts',2))):raise
+                if await self.back_off(state)<.05:raise
+                escapes+=1;remaining=left;previous=math.inf;self.stage(state)
+                self.get_logger().warning('%s: retry Spin %+.2f rad after back-off (%d)'%(state,left,escapes))
+                continue
             await self.select(True);await self.stationary()
+            attempt+=1
             if start is None or before is None:break
             after=self.odom_yaw()
             if after is None:break
@@ -1157,6 +1644,21 @@ class TaskManager(Node):
                 self.spin_overshoot=.5*self.spin_overshoot+.5*observed
             self.get_logger().info('%s: asked %+.2f rad, Spin %+.2f, turned %+.2f, remaining %+.2f; overshoot estimate %.2f rad'%(
                 state,float(delta),command,turned,remaining,self.spin_overshoot))
+        await self.settle_after_spin(state)
+    async def settle_after_spin(self,state):
+        # 12/11/2026 (người dùng yêu cầu): quay tại chỗ khi CHỞ HÀNG, bánh cao su trượt nên AMCL
+        # lệch góc vài độ trong lúc quay; obstacle layer vẽ tường theo góc sai vào vùng trống ->
+        # bước lập đường ngay sau đó báo chặn ảo (ROUTE_BLOCKED_NAV_DROP 12/11 09:11). Đứng yên
+        # spin_settle giây cho scan qua Wi-Fi tới và AMCL kéo góc về, rồi xóa costmap và chờ
+        # quét lại (clear_carried_pallet_marks: xóa + 1,2 s) để chỉ còn vật cản theo góc đúng.
+        # Chỉ xe thật (spin_compensation) và khi đang chở; không tải/SIM giữ như cũ.
+        # Chưa đo trên sàn: 1 s là ước lượng; AMCL chỉ cập nhật khi đã quay > update_min_a.
+        settle=float(self.p.get('spin_settle',1.))
+        if settle<=0. or not getattr(self,'spin_compensation',False):return
+        if not getattr(self,'footprint_loaded',self.load_required):return
+        self.get_logger().info('%s: loaded spin done; settling %.1f s for AMCL, then clearing costmaps'%(state,settle))
+        await self.pause(settle)
+        await self.clear_carried_pallet_marks()
     def odom_yaw(self):
         # Góc thân xe trong khung odom (EKF trên Pi): liên tục, không nhảy theo AMCL như map.
         try:return yaw(self.tf.lookup_transform('odom','base_link',rclpy.time.Time()).transform.rotation)
@@ -1168,7 +1670,7 @@ class TaskManager(Node):
         retreat=compose(inserted,[-self.p['retreat_distance'],0.,0.])
         return pre,inserted,retreat
     async def plan_dynamic_mission(self,pick,drop):
-        self.stage('PLAN_MISSION');await self.select(True);await self.stationary()
+        self.stage('PLAN_MISSION');await self.select(True);await self.stationary();self.escaped_states=set()
         await self.wait(self.nav_cancel.call_async(CancelGoal.Request()),5.)
         self.dynamic_pick=pick;self.dynamic_drop=drop;self.dynamic_segments={};self.approved_sha256='';self.face_anchor=None;self.track_lost_since=None
         self.via_x_target=None;self.pallet_seen=None;self.watch_samples=[]
@@ -1247,7 +1749,7 @@ class TaskManager(Node):
             segments.append(dict(stage=name,kind='lidar_docking',collision_checked=False,poses=straight_samples(start,end)))
         line('ALIGN_PICK',self.dynamic_pick['approach'],pre);line('INSERT_PICK',pre,inserted)
         line('RETREAT_PICK',inserted,retreat);segments.append(self.dynamic_segments['NAV_DROP'])
-        release=self.dynamic_drop['approach'];withdrawn=compose(release,[-self.p['retreat_distance'],0.,0.])
+        release=self.dynamic_drop['approach'];withdrawn=compose(release,[-(getattr(self,'drop_retreat_distance',0.) or self.p['retreat_distance']),0.,0.])
         line('RETREAT_DROP',release,withdrawn)
         if 'RETURN_HOME' in self.dynamic_segments:segments.append(self.dynamic_segments['RETURN_HOME'])
         self.publish_route(segments,segments[0]['poses'][0],inserted,release)
@@ -1308,7 +1810,9 @@ class TaskManager(Node):
             route_source='dynamic_planned' if self.dynamic else ('approved_preview' if self.approved_file else 'live_planner'),approved_sha256=self.approved_sha256,withdrawal_clearance=self.p['retreat_distance'],home=None if self.dynamic else self.p['home'],docking_uses_live_lidar=True,terminal_distance=self.p.get('terminal_distance',.5),retreat_minimum=self.p['retreat_distance'],turn_setup_distance=self.p.get('turn_setup_distance',0.),lift_at=ai,release_at=bi,segments=segments))))
         self.get_logger().info('Full mission route planned before NAV_PICK: '+str(len(segments))+' segments')
     async def stationary(self):
-        self.command();end=time.monotonic()+4.;stable=None
+        # persistent_recovery: lệnh qua Wi-Fi trễ ~1 s + ramp firmware, xe trên sàn trơn có lúc
+        # trôi/lắc quá 4 s; chờ tới 10 s rồi mới coi là xe không dừng được.
+        self.command();end=time.monotonic()+(10. if getattr(self,'persistent_recovery',False) else 4.);stable=None
         while True:
             t=self.data['odom'].twist.twist
             if max(abs(t.linear.x),abs(t.linear.y),abs(t.angular.z))<.008:
@@ -1766,6 +2270,8 @@ class TaskManager(Node):
         self.stage('DETECT_PICK');await self.stationary()
         # Xe thật (replan_on_block): người/vật tạm che mặt pallet thì chờ rồi dò lại, tối đa 3 lần.
         attempts=3 if getattr(self,'replan_on_block',False) else 1
+        # persistent_recovery: dò lại tới hết recovery_timeout (mỗi lượt ~7 s) thay vì 3 lượt.
+        if getattr(self,'persistent_recovery',False):attempts=max(attempts,int(self.recovery_timeout/7.)+1)
         for attempt in range(attempts):
             result=await self.collect_pick_face(station,5.)
             if result is not None:break
@@ -1954,7 +2460,11 @@ class TaskManager(Node):
             while f is None and time.monotonic()<end:
                 f=self.observation(station)
                 if f is None:await self.pause()
-            if f is None:raise MissionError('PARCEL_FACE_NOT_OBSERVABLE')
+            if f is None:
+                # persistent_recovery: ALIGN (dock_with_recovery) tự lùi ra nhìn lại và thử lại.
+                if getattr(self,'persistent_recovery',False):
+                    self.get_logger().warning('%s: pallet face not visible; leaving it to ALIGN'%state);return
+                raise MissionError('PARCEL_FACE_NOT_OBSERVABLE')
             # Xe thật: lệch nhỏ hơn orient_min_yaw thì để ALIGN xử lý (lidar_pulse
             # 0,15 rad/s dừng theo LiDAR). Spin ≥0,30 rad/s qua smoother lố ~0,14 rad: 29/10
             # xin -0,10 rad thì đổi ~0,24 rad, lắc ±0,1 tới PALLET_ORIENTATION_TIMEOUT.
@@ -1963,16 +2473,70 @@ class TaskManager(Node):
                 # Hết lượt Spin: còn trong tầm ALIGN (detect_face nhận tới 0,40 rad)
                 # thì giao cho ALIGN thay vì báo lỗi. SIM (orient_min_yaw=0) giữ lỗi.
                 if getattr(self,'orient_min_yaw',0.)>0. and abs(f['yaw'])<.30:return
+                if getattr(self,'persistent_recovery',False):
+                    self.get_logger().warning('%s: yaw %.3f rad left after 6 spins; ALIGN pivots the rest'%(state,f['yaw']));return
                 break
             # Under-step the measured angle to absorb the smoother/gate stop
             # delay; re-observe LiDAR after each collision-checked rotation.
             await self.select(False)
             # 08/11/2026: 12 -> 8 s. Góc xin nhỏ (< ~0,3 rad), lúc bánh kẹt ma sát chờ 12 s vô ích.
             goal=Spin.Goal();goal.target_yaw=float(.75*f['yaw']);goal.time_allowance.sec=8
-            await self.action(self.spin_action,goal,11.)
+            try:await self.action(self.spin_action,goal,11.)
+            except MissionError as error:
+                # Spin kẹt ma sát/"Collision Ahead": ALIGN tiến + bẻ lái vẫn sửa được góc.
+                if not (getattr(self,'persistent_recovery',False) and str(error).startswith('ACTION_FAILED_')):raise
+                await self.select(True);await self.stationary()
+                self.get_logger().warning('%s: Spin failed (%s); leaving the rest to ALIGN'%(state,error));return
             await self.select(True);await self.stationary()
             self.filtered_face=None;self.fit_stamp=None
         raise MissionError('PALLET_ORIENTATION_TIMEOUT')
+    # Lỗi ALIGN/INSERT có thể làm lại được: lệch, mất mặt pallet một lúc (người/vật che), kẹt
+    # bánh, vật chắn trước mũi càng. Không gồm lỗi phần cứng/hủy (đi thẳng ra FAULT).
+    DOCK_RECOVERABLE=('INSERT_ALIGNMENT_LOST','DOCK_TIMEOUT','DOCK_ALIGN_NO_PROGRESS','PARCEL_FACE_NOT_OBSERVABLE',
+                      'DOCK_NO_MOTION','DOCK_SWEEP_BLOCKED','PALLET_ORIENTATION_TIMEOUT')
+    async def dock_with_recovery(self,station):
+        # ALIGN rồi INSERT. persistent_recovery: hỏng thì
+        # - INSERT mà càng đã trong pallet và còn thiếu ≤ insert_accept_short (5 cm) độ sâu:
+        #   coi như cắm xong (pallet đã nằm trên càng, nâng được), không hủy;
+        # - còn lại: dừng, lùi rút càng ra (nếu đã vào), chờ chút, ALIGN + INSERT lại từ đầu,
+        #   tối đa dock_retries lần. Hết lượt mới hủy với mã lỗi gốc.
+        retries=self.dock_retries if getattr(self,'persistent_recovery',False) else 0
+        accept_short=.05
+        for attempt in range(retries+1):
+            self.last_insert=None;inserting=False
+            try:
+                await self.dock(station)
+                inserting=True
+                await self.dock(station,True)
+                return
+            except MissionError as error:
+                code=str(error)
+                if not getattr(self,'persistent_recovery',False) or code not in self.DOCK_RECOVERABLE:raise
+                self.command()
+                li=getattr(self,'last_insert',None)
+                if inserting and li and li['tips_in']>.03 and li['ex']<=accept_short:
+                    self.get_logger().warning(
+                        'INSERT %s but forks already %.3f m inside, only %.3f m short of full depth '
+                        '(lateral %.3f, yaw %.3f): treating as inserted, continuing to lift'%(
+                        code,li['tips_in'],max(0.,li['ex']),li['lateral'],li['yaw']))
+                    await self.wait_drift()
+                    return
+                if attempt>=retries:
+                    self.get_logger().error('%s: %s after %d dock attempts; giving up'%(self.state,code,attempt+1))
+                    raise
+                self.get_logger().warning('%s: %s; backing out and re-aligning (retry %d/%d)'%(
+                    self.state,code,attempt+1,retries))
+                await self.wait_drift()
+                # Rút càng ra hẳn (thêm 12 cm) rồi mới căn lại, để không xoay khi càng còn trong
+                # pallet. Mất mặt pallet khi chưa vào: lùi 10 cm cho LiDAR nhìn lại toàn mặt.
+                tips=li['tips_in'] if li else None
+                back=max(.10,tips+.12) if tips is not None and tips>-.05 else (.10 if code=='PARCEL_FACE_NOT_OBSERVABLE' else 0.)
+                if back>0.:
+                    moved=await self.drive_back('DOCK_BACKOUT',back)
+                    self.get_logger().info('DOCK_BACKOUT: backed %.2f m (asked %.2f)'%(moved,back))
+                # Người/vật che hoặc chắn: chờ lâu hơn cho đi qua.
+                await self.pause(2. if code in ('PARCEL_FACE_NOT_OBSERVABLE','DOCK_SWEEP_BLOCKED') else .5)
+                self.filtered_face=None;self.fit_stamp=None
     async def dock(self,station,insert=False):
         if getattr(self,'dock_no_strafe',False):return await self.dock_steer(station,insert)
         self.stage('INSERT' if insert else 'ALIGN');target=self.p['inserted_distance' if insert else 'preinsert_distance']
@@ -2031,7 +2595,9 @@ class TaskManager(Node):
         lat_tol=getattr(self,'dock_lateral_tol',0.) or station.get('lateral_tolerance',.006)
         yaw_tol=self.dock_yaw_tolerance()
         dist_tol=max(station.get('distance_tolerance',.003),getattr(self,'dock_distance_tolerance',0.))
-        speed=self.dock_min_linear;backing=False
+        # speed: tiến (ALIGN/INSERT riêng); back: lùi, giữ dock_min_linear.
+        back=self.dock_min_linear
+        speed=(self.dock_insert_speed if insert else self.dock_align_speed) or back;backing=False
         lost_lat=max(.014,2*lat_tol);lost_yaw=max(.055,yaw_tol+.03)
         # Mũi càng nằm trước LiDAR fork_tip_x - laser_x; dist nhỏ hơn thế + 3 cm nghĩa
         # là càng đã qua mặt pallet LiDAR thấy. 30/10/2026 hủy INSERT_ALIGNMENT_LOST
@@ -2043,6 +2609,9 @@ class TaskManager(Node):
         # biết đang sửa trục nào. Đếm số lần lùi-vào-lại và số xung quay để dừng sớm
         # với lỗi rõ nghĩa thay vì chờ hết dock_steer_timeout.
         align_pulses=0;align_stall=0;yaw_before=None;reapproaches=0
+        # pivot: dict(dir=+1 tiến/-1 lùi, yaw=góc mặt pallet cần giữ, phase turn|drive|square,
+        # sign=dấu lệch ngang lúc bắt đầu, stop_ex=ex dừng khi lùi, pulses=số xung quay).
+        pivot=None
         # Theo dõi tiến độ của nhánh "tiến" (dock_no_motion).
         fwd_ref=None;fwd_since=0.;fwd_sign=0;fwd_stalls=0;settles=0
         # Lệnh bánh trễ ~1 s (smoother + ramp firmware) nên ở 0,12 m/s xe lố
@@ -2085,6 +2654,9 @@ class TaskManager(Node):
             if insert:
                 o=self.data['odom'].pose.pose
                 last=(dist,tips_in,(o.position.x,o.position.y,yaw(o.orientation),ex))
+                # Cho insert_with_recovery biết càng đã vào bao sâu khi INSERT hỏng: quyết định
+                # coi như cắm xong hay lùi ra bao nhiêu để căn lại.
+                self.last_insert=dict(tips_in=tips_in,ex=ex,lateral=y_f,yaw=f['yaw'])
                 if time.monotonic()-last_log>.5:last_log=time.monotonic();log_face('INSERT',f,dist,y_f,ex,tips_in)
             elif time.monotonic()-last_log>.5:
                 last_log=time.monotonic();log_face('ALIGN'+(' (backing)' if backing else ''),f,dist,y_f,ex,tips_in)
@@ -2092,7 +2664,17 @@ class TaskManager(Node):
                 # Càng chưa vào pallet: lệch gấp đôi dung sai ALIGN thì hủy như cũ.
                 self.command();log_face('INSERT_ALIGNMENT_LOST',f,dist,y_f,ex,tips_in)
                 raise MissionError('INSERT_ALIGNMENT_LOST')
-            if insert and tips_in>inside_margin:
+            # 13/11/2026 (người dùng yêu cầu, log 15:59): càng vào 7,4 cm, lệch góc > yaw_tol nên
+            # xe QUAY TẠI CHỖ một xung -> càng gạt pallet lệch đi: lateral 0,104 m, yaw 0,198 rad
+            # -> INSERT_ALIGNMENT_LOST dù đã gần đủ sâu (ex -0,018). persistent_recovery: càng đã
+            # trong pallet thì KHÔNG quay tại chỗ, chỉ tiến chậm giữ hướng song song pallet (bẻ lái
+            # rất nhẹ); lệch quá ngưỡng thì báo lỗi để insert_with_recovery quyết định (đủ sâu ->
+            # coi như cắm xong; chưa -> lùi ra, căn lại, cắm lại).
+            inside=insert and tips_in>inside_margin and getattr(self,'persistent_recovery',False)
+            if inside and (abs(y_f)>.08 or abs(f['yaw'])>.25):
+                self.command();log_face('INSERT_ALIGNMENT_LOST (inside, no in-place turn)',f,dist,y_f,ex,tips_in)
+                raise MissionError('INSERT_ALIGNMENT_LOST')
+            if insert and tips_in>inside_margin and not inside:
                 # Càng đã trong pallet: lệch quá xa thì có thể đang đẩy pallet hoặc đo
                 # nhầm vật khác -> hủy; còn lại dừng hẳn, xoay hoặc đi ngang một xung
                 # (dừng theo LiDAR) rồi đo lại. Ưu tiên xoay: đi ngang trên sàn trơn
@@ -2113,7 +2695,50 @@ class TaskManager(Node):
                     await self.lidar_pulse(station,axis,error)
                     self.filtered_face=None;self.fit_stamp=None;last_good=time.monotonic();stable=None;continue
             vx=wz=0.
-            if backing:
+            if not insert and pivot is None and getattr(self,'dock_pivot_correct',False) and abs(y_f)>lat_tol:
+                # Đủ chỗ phía trước (ex >= 0,15 m, góc <= 0,35 rad): quay hướng về điểm chuẩn
+                # bị trên đường tâm rồi tiến tới đó. Không đủ: lùi chéo về điểm trên đường tâm
+                # cách điểm chuẩn bị dock_reapproach_distance. Hình học trong khung mặt pallet:
+                # tiến thì dy/ds = sin(psi), lùi thì -sin(psi), psi = -f['yaw'].
+                forward=ex>=.15 and math.atan2(abs(y_f),ex)<=.35
+                if forward:target_yaw=math.atan2(y_f,ex);stop_ex=None
+                else:
+                    stop_ex=self.dock_reapproach_distance
+                    target_yaw=-math.atan2(y_f,max(stop_ex-ex,.10))
+                target_yaw=clamp(target_yaw,.35)
+                reapproaches+=1
+                if reapproaches>3:
+                    self.command();log_face('DOCK_ALIGN_NO_PROGRESS',f,dist,y_f,ex,tips_in)
+                    raise MissionError('DOCK_ALIGN_NO_PROGRESS')
+                self.get_logger().info('ALIGN pivot #%d (%s): lateral %.3f m, turn to face yaw %+.3f rad'%(
+                    reapproaches,'forward' if forward else 'reverse',y_f,target_yaw))
+                pivot=dict(dir=1 if forward else -1,yaw=target_yaw,phase='turn',sign=math.copysign(1.,y_f),stop_ex=stop_ex,pulses=0)
+                self.command();await self.stationary()
+            if pivot is not None:
+                if pivot['phase'] in ('turn','square'):
+                    goal=pivot['yaw'] if pivot['phase']=='turn' else 0.
+                    # Tối đa 3 xung mỗi lần quay; chưa đạt thì vẫn đi tiếp, vòng sau đo lại.
+                    if abs(f['yaw']-goal)>yaw_tol and pivot['pulses']<3:
+                        pivot['pulses']+=1
+                        log_face('ALIGN pivot %s #%d'%(pivot['phase'],pivot['pulses']),f,dist,y_f,ex,tips_in)
+                        await self.lidar_pulse(station,'yaw',f['yaw']-goal,goal)
+                        self.filtered_face=None;self.fit_stamp=None;last_good=time.monotonic();stable=None;fwd_ref=None
+                        continue
+                    pivot['pulses']=0
+                    if pivot['phase']=='square':pivot=None;fwd_ref=None;continue
+                    pivot['phase']='drive'
+                # drive: đi thẳng ở tốc độ chậm (back) giữ góc đã quay; dừng sớm một đoạn
+                # vì lệnh trễ ~1 s, phần dư sửa bằng Stanley khi tiến vào.
+                lead=back*.8*abs(math.sin(pivot['yaw']))
+                done=pivot['sign']*y_f<=lead
+                if pivot['dir']>0:done=done or ex<=dist_tol
+                else:done=done or ex>=pivot['stop_ex']+.10
+                if done:
+                    await self.wait_drift();pivot['phase']='square'
+                    self.filtered_face=None;self.fit_stamp=None;last_good=time.monotonic();stable=None;fwd_ref=None
+                    continue
+                vx=pivot['dir']*back;wz=clamp(1.2*(f['yaw']-pivot['yaw']),.20)
+            elif backing:
                 # Lùi thẳng, chỉ giữ hướng vuông góc mặt; lần tiến sau sửa lệch ngang.
                 if ex>=self.dock_reapproach_distance:
                     backing=False;reapproaches+=1;align_pulses=align_stall=0;yaw_before=None
@@ -2122,16 +2747,19 @@ class TaskManager(Node):
                     if reapproaches>3:
                         self.command();log_face('DOCK_ALIGN_NO_PROGRESS',f,dist,y_f,ex,tips_in)
                         raise MissionError('DOCK_ALIGN_NO_PROGRESS')
-                else:vx=-speed;wz=clamp(1.2*f['yaw'],.20)
+                else:vx=-back;wz=clamp(1.2*f['yaw'],.20)
             elif ex>dist_tol:
                 # Hướng mong muốn nhập đường tâm sau quãng L; L giảm khi tới gần nhưng
                 # không dưới 0,20 m (bẻ lái gắt thì một bên bánh gần đứng, kẹt).
                 L=max(ex+.10,.20);psi_d=clamp(-math.atan2(y_f,L),.35)
-                vx=speed;wz=clamp(1.2*(psi_d-psi),.08 if insert else .20)
+                # Càng trong pallet (inside): không đuổi đường tâm nữa (phải xoay thân -> càng gạt
+                # pallet), chỉ giữ hướng song song mặt pallet, wz ≤ 0,05 rad/s khi đang tiến.
+                if inside:psi_d=0.
+                vx=speed;wz=clamp(1.2*(psi_d-psi),.05 if inside else .08 if insert else .20)
             elif not insert and ex<-back_margin:
                 # Lố sát pallet hơn điểm chuẩn bị cắm quá back_margin: lùi về.
-                vx=-speed;wz=clamp(1.2*f['yaw'],.20)
-            elif not insert and abs(y_f)>lat_tol:
+                vx=-back;wz=clamp(1.2*f['yaw'],.20)
+            elif not insert and abs(y_f)>lat_tol and not getattr(self,'dock_pivot_correct',False):
                 self.get_logger().info('ALIGN: lateral %.3f m > %.3f, backing out %.2f m'%(y_f,lat_tol,self.dock_reapproach_distance))
                 backing=True;continue
             elif not insert and abs(f['yaw'])>yaw_tol:
@@ -2203,7 +2831,7 @@ class TaskManager(Node):
             if not self.clear_sweep(vx):self.command();raise MissionError('DOCK_SWEEP_BLOCKED')
             await self.pause()
         raise MissionError('DOCK_TIMEOUT')
-    async def lidar_pulse(self,station,axis,error):
+    async def lidar_pulse(self,station,axis,error,target=0.):
         # Một xung quay ('yaw') hoặc đi ngang ('y') ở tốc độ tối thiểu, DỪNG THEO
         # LIDAR: odom đếm cả phần bánh trượt (29/10/2026 odom 19° vs thật ~4°).
         # Ngắt sớm một đoạn "lead" vì xe còn trôi khi lệnh về 0 (giảm tốc smoother/
@@ -2232,7 +2860,8 @@ class TaskManager(Node):
                 f=self.observation(station)
                 if f is not None:
                     seen=time.monotonic()
-                    if sign*(f['yaw'] if axis=='yaw' else f['y'])<=lead:break
+                    # target: góc mặt pallet cần đạt (khác 0 khi quay hướng về đường tâm).
+                    if sign*((f['yaw'] if axis=='yaw' else f['y'])-target)<=lead:break
                 elif time.monotonic()-seen>1.:break
             self.command(0.,sign*speed if axis=='y' else 0.,sign*speed if axis=='yaw' else 0.)
             if not self.clear_sweep(0.):self.command();raise MissionError('DOCK_SWEEP_BLOCKED')
@@ -2254,15 +2883,35 @@ class TaskManager(Node):
     async def retreat(self,state,station):
         self.stage(state);o=self.data['odom'].pose.pose;start=(o.position.x,o.position.y,yaw(o.orientation));end=time.monotonic()+40
         required=max(self.p['retreat_distance'],self.g['fork_tip_x']-self.p['laser_x']-self.p['inserted_distance']+.10)
+        if state=='RETREAT_DROP' and getattr(self,'drop_retreat_distance',0.)>0.:
+            # Không bao giờ ngắn hơn quãng rút hết càng khỏi pallet.
+            required=max(self.drop_retreat_distance,self.g['fork_tip_x']-self.p['laser_x']-self.p['inserted_distance']+.10)
         if not self.dynamic:
             _,_,target=station_poses(self.p,station)
             transform=self.tf.lookup_transform('map','base_link',rclpy.time.Time()).transform
             a=station['approach'][2]
             required=max(required,(transform.translation.x-target[0])*math.cos(a)+(transform.translation.y-target[1])*math.sin(a))
+        blocked_since=None
         while time.monotonic()<end:
             o=self.data['odom'].pose.pose
             distance=-((o.position.x-start[0])*math.cos(start[2])+(o.position.y-start[1])*math.sin(start[2]))
             if distance>=required:self.command();await self.stationary();return
+            if not self.clear_sweep(-.04) and getattr(self,'persistent_recovery',False):
+                # 13/11/2026: phía sau có vật/người thì ĐỨNG CHỜ thông (cộng thêm thời gian chờ vào
+                # hạn 40 s), không hủy. Đã thả hàng và càng đã rút ra thì đi tiếp như cũ.
+                clear=self.g['fork_tip_x']-self.p['laser_x']-self.p['inserted_distance']+.03
+                if state=='RETREAT_DROP' and distance>=clear:
+                    self.command();await self.stationary()
+                    self.get_logger().warning('RETREAT_DROP blocked after %.2f m (forks clear at %.2f m); continuing'%(distance,clear))
+                    return
+                now=time.monotonic()
+                if blocked_since is None:
+                    blocked_since=now;self.get_logger().warning('%s: blocked behind after %.2f m; waiting for it to clear'%(state,distance))
+                if now-blocked_since>self.recovery_timeout:raise MissionError('RETREAT_BLOCKED')
+                self.command();await self.pause();end+=time.monotonic()-now;continue
+            if blocked_since is not None:
+                self.get_logger().info('%s: rear clear again after %.1f s; continuing'%(state,time.monotonic()-blocked_since))
+                blocked_since=None
             if not self.clear_sweep(-.04):
                 # 31/10/2026: B sát vật phía sau, lùi được 0,21-0,22 m/0,35 m thì LiDAR chặn dù
                 # càng đã ra khỏi pallet. Đã thả (RETREAT_DROP) và càng rút hết thì dừng ở đây;
@@ -2277,11 +2926,13 @@ class TaskManager(Node):
             await self.pause()
         raise MissionError('RETREAT_TIMEOUT')
     async def execute(self,handle):
-        self.mission_goal=handle;self.events=[];self.code='';self.not_ready_since=None;self.start_blocked=None;self.started=time.monotonic();self.deadline=self.started+(handle.request.timeout or 420.)
+        self.mission_goal=handle;self.events=[];self.code='';self.not_ready_since=None;self.start_blocked=None;self.last_failure_detail='';self.started=time.monotonic();self.deadline=self.started+(handle.request.timeout or 420.)
         self.dynamic=handle.request.mission=='pick_and_place';self.refinement=None;self.initial_detection=None
-        self.route_segments=[]
+        self.route_segments=[];self.hold_since=None;self.last_insert=None
         try:
-            self.stage('CHECK_READY');self.check();await self.select(True);await self.stationary()
+            # pause() thay cho check(): persistent_recovery thì chờ dữ liệu tươi lại (tối đa
+            # hold_timeout) thay vì hủy ngay lúc bấm Run vì một tin scan trễ.
+            self.stage('CHECK_READY');await self.pause(.05);await self.select(True);await self.stationary()
             if not self.data['lift'].homed:
                 self.stage('HOME_LIFT');await self.action(self.home,HomeLift.Goal(timeout=60.),65.)
                 await self.wait_lift_settled('HOME_LIFT')
@@ -2301,14 +2952,14 @@ class TaskManager(Node):
                 else:
                     pick=station_from_approach(pose_values(handle.request.pick_pose),self.staging_distance,self.pallet_width,self.p['laser_x'])
                     await self.prepare_dynamic_pick(pick)
-                await self.plan_dynamic_mission(pick,drop)
+                await self.retry_no_path('PLAN_MISSION',lambda:self.plan_dynamic_mission(pick,drop))
             else:
                 pick,drop=self.p['a'],self.p['b']
                 await self.plan_mission()
             await self.nav_to(pick['approach'],'NAV_PICK')
             if self.dynamic:await self.refine_pick(pick)
             await self.orient(pick,'ORIENT_PICK')
-            await self.dock(pick);await self.dock(pick,True)
+            await self.dock_with_recovery(pick)
             await self.move_lift(self.p['carry_joint_position'],'LIFT_PICK')
             if getattr(self,'load_feedback','contacts')!='none' and not self.has_load():raise MissionError('NO_PALLET_CONTACT')
             self.load_required=True;self.loaded.publish(Bool(data=True));self.stage('VERIFY_LOAD');await self.pause(.8)
@@ -2316,7 +2967,7 @@ class TaskManager(Node):
             await self.nav_to(drop['approach'],'NAV_DROP')
             if not self.dynamic:
                 await self.orient(drop,'ORIENT_DROP')
-                await self.dock(drop);await self.dock(drop,True)
+                await self.dock_with_recovery(drop)
             self.load_required=False
             await self.move_lift(self.data['lift'].home_offset,'LOWER_RELEASE')
             end=time.monotonic()+3.
@@ -2343,6 +2994,8 @@ class TaskManager(Node):
             if handle.is_cancel_requested:handle.canceled()
             else:handle.abort()
             self.get_logger().error('P6 '+self.code)
+            if self.code.startswith('ACTION_FAILED_') and self.last_failure_detail:
+                self.get_logger().error('P6 chi tiet: '+self.last_failure_detail)
         finally:
             self.command();self.active=False;self.mission_goal=None;self.client_goal=None
         return RunMission.Result(success=self.code=='SUCCEEDED',code=self.code,final_state=self.state)
@@ -2353,7 +3006,7 @@ class TaskManager(Node):
                 self.sleepers.remove((deadline,f))
                 if not f.done():f.set_result(True)
         if not self.active:self.command()
-        msg=dict(dynamic=self.dynamic,refinement=self.refinement,initial_detection=self.initial_detection,route_ready=bool(self.route_segments),route_revision=self.route_revision,state=self.state,code=self.code,active=self.active,load_detected=self.has_load(),
+        msg=dict(dynamic=self.dynamic,refinement=self.refinement,initial_detection=self.initial_detection,route_ready=bool(self.route_segments),route_revision=self.route_revision,state=self.state,code=self.code,detail=self.last_failure_detail if self.code.startswith('ACTION_FAILED_') else '',active=self.active,load_detected=self.has_load(),
                  carrying=self.load_required,contacts=self.contact_debug,contact_messages=self.contact_messages,face=self.face,elapsed=now-self.started if self.started else 0.,events=self.events)
         self.status.publish(String(data=json.dumps(msg)))
         if self.mission_goal is not None:

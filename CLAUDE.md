@@ -104,7 +104,9 @@ tự động để chạy trên Pi → nới phạm vi thử bánh và hạ mứ
 | Trần PWM | **100 %** | `max_duty = 1.` (03/11/2026, nguồn motor 12 V; build df685c3a, **đã nạp 03/11 ~00:45**). Bản 70 % nạp 30/10 |
 | Giới hạn MCU | **10 rad/s** | `max_wheel_rad_s = 10.` |
 | Giới hạn phía ROS | **6 rad/s** (0,255 m/s với cao su r=0,0425; 0,30 m/s với mecanum r=0,05) | `wheels_real.yaml: max_wheel_speed: 6.0` (đè `esp32.yaml`) |
-| CPR danh nghĩa | **937,2** = 11 PPR × 4 (x4) × 21,3 | Chưa đo; `robot_measurements.yaml:36` |
+| Motor bánh | **GA25-370 12 V 60 rpm** (từ 10/11/2026; trước là 280 rpm) | Hộp số danh nghĩa 1:103, chưa xác nhận |
+| CPR danh nghĩa | **4532** = 11 PPR × 4 (x4) × 103 (cũ 937,2) | Chưa đo; phải khớp `board_config.h` ↔ `esp32.yaml encoder_cpr` |
+| PI + feedforward (motor 60 rpm, CHƯA thử) | Kp 0,45, Ki 2,2; ff 0,13 + 0,14·ω | Ước lượng từ bản 280 rpm (Kp 0,1/Ki 0,5; ff 0,19 + 0,028·ω); trần MCU 7 rad/s |
 | **Tốc độ nâng (đã nạp)** | **2500 xung/s** | `lift_max_steps_s = 2500.` — nâng 20.000 bước chỉ mất ~8,5 giây |
 | **Gia tốc nâng (đã nạp)** | **3000 xung/s²** | `lift_accel_steps_s2 = 3000.` — khởi động dứt khoát, tránh trượt bước |
 | **Tốc độ hạ (đã nạp)** | **2000 xung/s** | `home_steps_s = 2000.` — chạy mượt mà tới công tắc đáy |
@@ -541,3 +543,14 @@ ngang được nữa**. Mọi launch bringup (`sim`, `p5`, `p6`, `mapping`, `nav
 | `firmware/esp32/README.md` | Profile firmware, bảng chân, build/test, giới hạn |
 | `config/robot_measurements.yaml` | Số đo đã có vs còn thiếu, GPIO người dùng cung cấp |
 | `THIRD_PARTY_NOTICES.md` | Nguồn kế thừa và giấy phép |
+
+## graphify
+
+This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+
+Rules:
+- When graphify-out/graph.json exists, run `graphify query "<question>"` before your first grep, search or source-file read for a codebase question, and put this rule in every subagent prompt that explores code. Read raw files only for lines the graph or an earlier read already located. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
+- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+- A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.

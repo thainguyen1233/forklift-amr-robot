@@ -9,7 +9,9 @@ Chỉ đọc /map, /scan_raw (hoặc --scan) và TF; không ra lệnh bánh. Ch�
 (cùng máy Nav2), Pi cũng được nhưng chậm hơn và Pi đang bận LiDAR/ESP32/EKF.
 """
 import argparse
+import json
 import math
+import os
 import sys
 import time
 
@@ -38,6 +40,7 @@ class Matcher:
         self.res, self.ox, self.oy = info.resolution, info.origin.position.x, info.origin.position.y
         data = np.array(grid.data, dtype=np.int16).reshape(info.height, info.width)
         self.free = (data >= 0) & (data < 25)
+        self.occupied = data >= 65
         self.dist = distance_transform_edt(data < 65)*self.res
         self.score = np.exp(-self.dist**2/(2*sigma**2)).astype(np.float32)
         self.H, self.W = self.score.shape
@@ -53,6 +56,18 @@ class Matcher:
         v = np.zeros(i.shape, np.float32)
         v[ok] = self.score[j[ok], i[ok]]
         return v.mean(axis=1)
+
+    def footprint_hits(self, pose, xmin, xmax, halfwidth, shrink=.03, step=.02):
+        # Số ô TƯỜNG (static map) nằm trong khung xe đặt tại pose. Khung co vào `shrink` mỗi
+        # phía để dung sai bản đồ/AMCL vài cm sát tường không bị tính. Xe thật không thể đứng
+        # đè lên tường nên tư thế có nhiều ô tường trong khung là tư thế không thể có.
+        c, s = math.cos(pose[2]), math.sin(pose[2]); hits = 0
+        for u in np.arange(xmin+shrink, xmax-shrink+1e-9, step):
+            for v in np.arange(-halfwidth+shrink, halfwidth-shrink+1e-9, step):
+                i = int((pose[0]+u*c-v*s-self.ox)/self.res); j = int((pose[1]+u*s+v*c-self.oy)/self.res)
+                if 0 <= i < self.W and 0 <= j < self.H and self.occupied[j, i]:
+                    hits += 1
+        return hits
 
     def match_ratio(self, pose, pts, tol):
         # Tỉ lệ điểm LiDAR nằm cách tường <= tol: con số dễ đọc cho người vận hành.
@@ -81,6 +96,84 @@ def refine(m, pts_all, pose):
     return pose, float(m.evaluate(np.array([pose]), pts_all)[0])
 
 
+HINT_FILE = os.path.expanduser('~/.ros/forklift_last_pose.json')
+
+
+def map_key(grid):
+    # Dấu vân bản đồ: chỉ dùng pose nhớ khi đúng bản đồ đang chạy (kích thước, ô, gốc).
+    i = grid.info
+    return [i.width, i.height, round(i.resolution, 4), round(i.origin.position.x, 3), round(i.origin.position.y, 3)]
+
+
+def remember(path, period):
+    # 12/11/2026 (người dùng yêu cầu): chạy suốt phiên, ghi pose AMCL (TF map -> base_link)
+    # mỗi `period` giây vào file. Lần khởi động sau, khi phòng gần đối xứng cho hai tư thế
+    # ngang điểm, auto_localize chọn tư thế gần pose đã nhớ thay vì bắt đặt tay.
+    rclpy.init()
+    node = rclpy.create_node('pose_memory')
+    buf = tf2_ros.Buffer(); tf2_ros.TransformListener(buf, node)
+    got = {}
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+    node.create_subscription(OccupancyGrid, '/map', lambda m: got.__setitem__('map', m), latched)
+    # 12/11/2026 22:19: chỉ nhớ pose CUỐI là chưa đủ: xe chạy xong đứng giữa phòng, người vận
+    # hành bê về chỗ xuất phát quen thuộc rồi mới bật lại -> pose cuối không gần ứng viên nào.
+    # Nhớ thêm pose XUẤT PHÁT của tối đa 5 phiên gần nhất: lấy khi đã định vị và xe đứng yên
+    # (lệch < 5 cm, < 3°) 10 s đầu tiên, để AMCL kịp hội tụ sau /initialpose.
+    last = None; due = 0.; first = None; first_at = 0.; start_saved = False
+    try:
+        old = json.load(open(path))
+    except (OSError, ValueError):
+        old = {}
+    try:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=.2)
+            if time.monotonic() < due or 'map' not in got:
+                continue
+            due = time.monotonic()+period
+            try:
+                t = buf.lookup_transform('map', 'base_link', rclpy.time.Time()).transform
+            except Exception:
+                continue
+            pose = [round(t.translation.x, 3), round(t.translation.y, 3), round(yaw(t.rotation), 3)]
+            key = map_key(got['map'])
+            starts = [q for q in old.get('starts', []) if q.get('map') == key]
+            if not start_saved:
+                if first is None or math.hypot(pose[0]-first[0], pose[1]-first[1]) > .05 or abs(wrap(pose[2]-first[2])) > math.radians(3):
+                    first, first_at = pose, time.monotonic()
+                elif time.monotonic()-first_at >= 10.:
+                    start_saved = True
+                    starts = [q for q in starts if math.hypot(q['x']-pose[0], q['y']-pose[1]) > .2
+                              or abs(wrap(q['yaw']-pose[2])) > math.radians(20)]
+                    starts = ([dict(x=pose[0], y=pose[1], yaw=pose[2], map=key)]+starts)[:5]
+                    old['starts'] = starts; last = None
+            if pose == last:
+                continue
+            last = pose
+            old.update(x=pose[0], y=pose[1], yaw=pose[2], map=key, wall_time=time.time(), starts=starts)
+            tmp = path+'.tmp'
+            with open(tmp, 'w') as f:
+                json.dump(old, f)
+            os.replace(tmp, path)   # ghi nguyên tử: tắt nguồn giữa chừng không làm hỏng file
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def load_hint(path, grid, log):
+    try:
+        with open(path) as f:
+            h = json.load(f)
+    except (OSError, ValueError):
+        return None
+    key = map_key(grid)
+    hints = [(float(q['x']), float(q['y']), float(q['yaw'])) for q in h.get('starts', []) if q.get('map') == key]
+    if h.get('map') == key and 'x' in h:
+        hints.insert(0, (float(h['x']), float(h['y']), float(h['yaw'])))
+    if not hints:
+        log.info('Pose đã nhớ thuộc bản đồ khác hoặc chưa có: bỏ qua')
+    return hints
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--global', dest='global_search', action='store_true', help='tìm khắp vùng trống của bản đồ')
@@ -96,7 +189,16 @@ def main():
                     help='có tư thế khác gần ngang điểm (phòng đối xứng) thì KHÔNG gửi, để người vận hành đặt tay')
     ap.add_argument('--if-unlocalized', action='store_true',
                     help='đã có TF map -> base_link (người vận hành đặt pose rồi) thì bỏ qua')
+    ap.add_argument('--hint-file', default=HINT_FILE, help='file pose đã nhớ (mặc định ~/.ros/forklift_last_pose.json)')
+    ap.add_argument('--hint-radius', type=float, default=.5, help='tư thế cách pose nhớ trong bán kính này (m) mới dùng')
+    ap.add_argument('--hint-angle', type=float, default=35., help='và lệch góc trong khoảng này (độ)')
+    ap.add_argument('--remember', action='store_true', help='chạy nền, ghi pose AMCL vào --hint-file mỗi 2 s')
+    # Khung xe (robot.yaml: footprint_xmin/xmax/halfwidth, xe không tải) để loại tư thế đè tường.
+    ap.add_argument('--footprint', type=float, nargs=3, default=[-.1751, .4513, .225145],
+                    metavar=('XMIN', 'XMAX', 'HALFWIDTH'), help='khung xe trong base_link (m)')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
+    if args.remember:
+        return remember(args.hint_file, 2.)
 
     rclpy.init()
     node = rclpy.create_node('auto_localize')
@@ -178,6 +280,14 @@ def main():
                 break
 
     results = sorted((refine(m, pts_all, s) for s in seeds), key=lambda x: -x[1])
+    # 12/11/2026: log 19:28 và 19:34, ứng viên thứ hai (-0,33, -0,59, 82°) đạt > 90 % điểm nhưng
+    # đặt thân xe đè 36 ô tường (co khung 3 cm vẫn còn 7 ô) -> --strict từ chối, phải đặt tay.
+    # Bỏ các tư thế không thể có (>= 3 ô tường trong khung co 3 cm) trước khi xét "ngang điểm";
+    # nếu bỏ hết thì giữ danh sách cũ (bản đồ quá sát/lệch, không đoán thêm).
+    feasible = [r for r in results if m.footprint_hits(r[0], *args.footprint) < 3]
+    if feasible and len(feasible) < len(results):
+        log.info('Bỏ %d tư thế đặt thân xe đè lên tường bản đồ' % (len(results)-len(feasible)))
+        results = feasible
     best, score = results[0]
     ratio = m.match_ratio(best, pts_all, .08)
     log.info('Tốt nhất: x=%.3f y=%.3f yaw=%.1f°, điểm %.3f, khớp bản đồ %.0f%% (%.1f s)' % (
@@ -188,9 +298,31 @@ def main():
     if other is not None:
         log.warn('Có tư thế khác gần ngang điểm: x=%.2f y=%.2f yaw=%.0f° -> kiểm tra LiDAR trong RViz' % (
             other[0], other[1], math.degrees(wrap(other[2]))))
-        if args.strict:
+        # Dùng pose đã nhớ để chọn: chỉ khi ĐÚNG MỘT nhóm tư thế ngang điểm nằm gần pose nhớ.
+        # Xe bị bê sang chỗ khác thì không nhóm nào gần -> vẫn bắt đặt tay như cũ.
+        hints = load_hint(args.hint_file, got['map'], log) or []
+        chosen = None
+        if hints:
+            # Gần BẤT KỲ pose nhớ nào (pose cuối phiên trước hoặc pose xuất phát các phiên trước).
+            near = [p for p, s in results if s > .9*score and any(
+                math.hypot(p[0]-h[0], p[1]-h[1]) <= args.hint_radius and abs(wrap(p[2]-h[2])) <= math.radians(args.hint_angle)
+                for h in hints)]
+            groups = []
+            for p in near:
+                if all(math.hypot(p[0]-q[0], p[1]-q[1]) > .3 or abs(wrap(p[2]-q[2])) > math.radians(20) for q in groups):
+                    groups.append(p)
+            if len(groups) == 1:
+                chosen = groups[0]
+                log.info('Chọn tư thế gần pose đã nhớ (%d pose nhớ): x=%.3f y=%.3f yaw=%.1f°' % (
+                    len(hints), chosen[0], chosen[1], math.degrees(wrap(chosen[2]))))
+        if chosen is not None:
+            best = chosen; ratio = m.match_ratio(best, pts_all, .08)
+        elif args.strict:
             log.error('--strict: không tự gửi /initialpose khi có hai tư thế gần ngang điểm; đặt 2D Pose Estimate trên RViz')
             return 1
+        else:
+            log.warn('Tự chọn tư thế điểm cao nhất (x=%.2f y=%.2f yaw=%.0f°). Nếu điểm LiDAR không đè tường trên RViz '
+                     'thì đặt lại bằng 2D Pose Estimate' % (best[0], best[1], math.degrees(wrap(best[2]))))
     if ratio < .5:
         log.error('Khớp dưới 50%%: không gửi /initialpose (bản đồ sai phòng, bị che nhiều hoặc đồ đạc đổi chỗ)')
         return 1

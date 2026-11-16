@@ -62,7 +62,7 @@ T=1500 ms | FL pwm=25% enc=450 rpm=96.0 | FR pwm=0% enc=0 rpm=0.0 | RL pwm=0% en
 
 - `pwm`: lệnh PWM có dấu; `enc`: số đếm x4 tích lũy, có dấu.
 - `rpm`: tốc độ trục ra hộp số/bánh trong khoảng lấy mẫu vừa qua, có dấu.
-- CPR danh nghĩa **11 × 21,3 × 4 = 937,2** count/vòng trục ra, chưa hiệu chuẩn.
+- CPR danh nghĩa **11 × 103 × 4 = 4532** count/vòng trục ra (motor 60 rpm từ 10/11/2026; motor 280 rpm cũ 11 × 21,3 × 4 = 937,2), chưa hiệu chuẩn.
 - Encoder được đọc bằng ngắt CHANGE ở cả A và B. Quy ước giải mã thô giống firmware chính:
   chuỗi AB `00 → 01 → 11 → 10 → 00` đếm +4 trước khi nhân `ENCODER_SIGN`.
   Số đếm âm không làm dừng motor.

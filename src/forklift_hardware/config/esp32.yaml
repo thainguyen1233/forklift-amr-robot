@@ -8,8 +8,10 @@ esp32_bridge:
     serial_protocol: simple
     # Enable after fresh telemetry and a zero command from the command gate.
     auto_arm: true
-    # Nominal encoder calibration: 11 PPR * x4 * 21.3, verify on output shaft.
-    encoder_cpr: 937.2
+    # 10/11/2026: motor 60 rpm (hộp số danh nghĩa 1:103). 11 PPR * x4 * 103 = 4532.
+    # PHẢI KHỚP nominal_gear_ratio trong firmware board_config.h. CHƯA đo: quay tay bánh
+    # 10 vòng, CPR = Δticks/10. Motor 280 rpm cũ: 937.2 (1:21,3).
+    encoder_cpr: 4532.0
     # CAD geometry remains provisional on hardware; overrides injected into gate.
     # real.launch.py ĐÈ wheel_radius/kinematic_sum/max_wheel_speed/drive_type bằng
     # hồ sơ trong wheels_real.yaml (wheel_type:=rubber mặc định). Giá trị dưới đây

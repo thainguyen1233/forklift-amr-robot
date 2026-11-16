@@ -44,6 +44,25 @@ EXPLANATIONS = {
     'ROUTE_BLOCKED_REFINE_PICK': 'Vat can chan loi vao pallet: don khu truoc pallet',
 }
 
+# ACTION_FAILED_<status>_<LY_DO> (task_manager đọc lý do từ /rosout của Nav2, 09/11/2026):
+# nguyên nhân + việc người vận hành nên làm. Vị trí ô chặn nằm ở dòng log "P6 chi tiet".
+NAV2_FAILURES = {
+    'PATH_BLOCKED': 'Nav2 huy: 0,45 m duong phia truoc cham vat can tren local costmap; xem "P6 chi tiet" de biet o chan, don vat hoac dinh vi lai',
+    'SPIN_COLLISION': 'Nav2 huy: quay tai cho se cham vat can (xe co tai can khoang rong ~0,57 m quanh tam); dua xe ra cho thoang',
+    'SPIN_TIMEOUT': 'Nav2 huy: quay tai cho qua cham, het thoi gian Spin; kiem tra pin, WHEEL_TRACKING_WARNING tren /esp32/status',
+    'TURN_COLLISION': 'Nav2 huy: quay sua goc cuoi duong se cham vat can; chon diem dung xa tuong hon',
+    'PREDICTION_COLLISION': 'Nav2 huy: quy dao MPPI cham vat can; don duong',
+    'NO_PROGRESS': 'Nav2 huy: xe khong di duoc 8 cm trong 8 s (ket banh hoac quay tai cho qua lau)',
+    'OFF_ROUTE': 'Nav2 huy: xe lech khoi duong qua 12 cm (truot banh/AMCL nhay); dinh vi lai',
+    'BAD_COMMAND': 'Nav2 huy: MPPI ra lenh khong hop le',
+    'START_IN_LETHAL': 'Diem xuat phat nam trong o vat can: lui vai cm khoi tuong hoac dinh vi lai',
+    'GOAL_CORRIDOR_BLOCKED': 'Hanh lang thang cuoi vao dich bi chan: chon o rong hon',
+    'NO_ROUTE': 'Planner khong lap duoc duong',
+    'TF_STALE': 'TF/odom tre (Wi-Fi): kiem tra ket noi Pi-laptop, RMW cyclonedds',
+    'TF_ERROR': 'Loi TF map/odom/base_link: kiem tra AMCL va EKF',
+    'UNKNOWN': 'Nav2 huy ma khong ghi ly do: xem log controller_server/behavior_server',
+}
+
 # Mã task_manager từ chối goal (topic /mission/reject) -> việc người vận hành phải làm.
 # Phần "detail" do task_manager gửi kèm đã nói rõ số đo, nên ở đây chỉ là hành động.
 REJECT_ACTIONS = {
@@ -311,6 +330,11 @@ class MissionInput(Node):
         if code == 'NO_VALID_PATH_NAV_PICK':
             return ('O lay khong toi duoc: khong co loi vao truoc mat pallet' if self.pallet_mode
                     else 'O lay khong toi duoc: lui diem dung ra (~0,65 m truoc mat pallet)')
+        if code.startswith('ACTION_FAILED_'):
+            # ACTION_FAILED_6_PATH_BLOCKED -> PATH_BLOCKED; mã cũ không có lý do giữ nguyên.
+            parts = code.split('_', 3)
+            if len(parts) == 4 and parts[3] in NAV2_FAILURES:
+                return NAV2_FAILURES[parts[3]]
         return EXPLANATIONS.get(code, code)
 
     # --- lưu / nạp / xóa --------------------------------------------------
