@@ -143,26 +143,12 @@ inline forklift_mcu::Config control_config() {
   }
   // Lệnh P (duty thô, bỏ qua PI) chỉ dùng khi kê bánh đo trên bàn.
   c.bench_duty_command = base_bench_profile;
-  // 10 -> 7 rad/s (10/11/2026, motor 60 rpm): không tải chỉ ~6,28 rad/s nên 10 vô nghĩa, và
-  // ràng buộc velocity_duty*max_wheel_rad_s <= max_duty (0,14*10 = 1,4 > 1) sẽ làm config
-  // không hợp lệ (capabilities 0). 0,14*7 = 0,98 hợp lệ; ROS vẫn giữ trần 6 rad/s.
+  // Trần vận tốc bánh phía MCU (rad/s).
   c.max_wheel_rad_s = 7.;
-  // Ramp tăng/giảm tốc bánh (rad/s²). Mặc định core 2,0 = chỉ ~0,38 rad/s² thân xe
-  // khi quay (r 0,05 / k 0,26) và 0,1 m/s² khi đi ngang: 30/10/2026 xung quay
-  // 0,25 rad/s cần ~0,65 s mới dừng, lố ~9° quanh đích; đi ngang 0,09 m/s trôi 4-7 cm.
-  // 6,0 -> dừng nhanh gấp 3. PI đã kiểm trên sàn tới 4 rad/s (29/10), feedforward giữ
-  // bánh bám ramp. Chưa đo lại sau khi đổi.
-  c.wheel_accel = 6.;
-  // Trần PWM 0,50 -> 0,70 (30/10/2026, người dùng yêu cầu). Bánh cao su skid-steer khi
-  // quay tại chỗ phải kéo lê bánh ngang nên cần mô-men lớn hơn đi thẳng nhiều; với trần
-  // 0,50 PI dễ kịch trần khi quay. Trần này chặn cả PI lẫn lệnh P thử bàn. CHƯA đo điện
-  // áp nguồn so với định mức motor GA25-370 (robot_measurements.yaml chưa có) và dòng
-  // khi kẹt: theo dõi nhiệt motor/driver BTS7960 khi thử.
-  // 0,70 -> 1,0 (03/11/2026, người dùng xác nhận nguồn motor 12 V = định mức GA25-370 12 V):
-  // quay tại chỗ trên sàn ở 0,5-0,6 rad/s vẫn kẹt cả 4 bánh vì PI đã kịch trần 0,70; tăng
-  // tốc độ lệnh không thêm mô-men, chỉ trần duty mới thêm. Kẹt lâu ở 100% thì dòng kẹt lớn
-  // (stall chỉ là warning, không cắt): sờ nhiệt motor/driver sau vài lần quay. Chưa đo dòng.
-  c.max_duty = 1.;
+  // Ramp tăng/giảm tốc bánh (rad/s²).
+  c.wheel_accel = 2.;
+  // Trần duty PWM (0..1), chặn cả PI lẫn lệnh P.
+  c.max_duty = .5;
   c.steps_per_m = provisional_lift_steps_per_m;
   c.travel_m = lift_max_steps / provisional_lift_steps_per_m;
 
