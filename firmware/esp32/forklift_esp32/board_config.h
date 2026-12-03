@@ -79,11 +79,7 @@ constexpr bool simple_serial = true;
 constexpr uint32_t control_period_us = 10000;
 constexpr uint32_t telemetry_period_us = 50000;  // 20 Hz
 
-// Thông số PI vận tốc bánh xe (FL, FR, RL, RR) — GIÁ TRỊ KHỞI ĐIỂM, CHƯA TINH CHỈNH.
-// [BÀI TẬP] Tự xác định Kp, Ki cho motor GA25-370 60 rpm trên sàn thật:
-//  - Đo đáp ứng bước vận tốc (gửi lệnh G,kp,ki,0 qua Serial, đọc dòng V của telemetry).
-//  - Tiêu chí gợi ý: vọt lố < 15 %, thời gian xác lập < 0,5 s, bám ổn ở 0,8 rad/s.
-//  - Ghi lại đồ thị và bộ số cuối cùng trong báo cáo.
+// Thông số PI vận tốc bánh xe (FL, FR, RL, RR). Giá trị khởi điểm, chưa tinh chỉnh.
 constexpr forklift_mcu::Gains wheel_pi[4] = {
   {0.1, 0.5, 0.0},  // FL
   {0.1, 0.5, 0.0},  // FR
@@ -92,7 +88,6 @@ constexpr forklift_mcu::Gains wheel_pi[4] = {
 };
 
 // Feedforward bù ma sát: duty = static + velocity·ω (FL, FR, RL, RR). 0 = PI thuần.
-// [BÀI TẬP] Đo bằng lệnh P (duty thô) trên sàn ở nhiều mức duty, khớp đường thẳng duty–ω.
 // Ràng buộc firmware: static < max_duty và velocity*max_wheel_rad_s <= max_duty.
 constexpr double wheel_static_duty[4] = {0.0, 0.0, 0.0, 0.0};
 constexpr double wheel_velocity_duty[4] = {0.0, 0.0, 0.0, 0.0};

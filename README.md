@@ -5,11 +5,6 @@ bằng Nav2, tự tiếp cận pallet, chèn càng, nâng, chở tới điểm g
 Phần mềm chạy trên **ROS 2 Humble**; xe thật dùng **Raspberry Pi + ESP32**, mô phỏng
 dùng **Gazebo Fortress**.
 
-> **Dành cho nhóm phát triển tiếp theo.** Repo này là bản khung của một đồ án đã hoàn thành.
-> Một số module đã được gỡ và một số thông số đã đưa về giá trị khởi điểm, để nhóm sau
-> tự thiết kế, hiệu chuẩn và cải tiến. Xem [Bài toán cho khóa sau](#bài-toán-cho-khóa-sau)
-> trước khi bắt đầu. GIF và kết quả bên dưới là của hệ thống hoàn chỉnh.
-
 <!-- Thêm ảnh hoặc GIF xe thật tại đây, ví dụ: ![Xe nâng AMR](docs/images/robot.jpg) -->
 
 <p align="center">
@@ -21,7 +16,7 @@ dùng **Gazebo Fortress**.
 
 ![Quỹ đạo nhiệm vụ lấy–giao pallet trong mô phỏng](results/final/dynamic_mission/trajectories.png)
 
-## Tính năng của hệ thống hoàn chỉnh
+## Tính năng
 
 - **Lập bản đồ (SLAM)** bằng SLAM Toolbox; xuất thêm bản đồ xác suất và quỹ đạo xe.
 - **Định vị AMCL** kết hợp **EKF** (odometry bánh + gyro IMU MPU6500).
@@ -108,10 +103,7 @@ Mỗi terminal mới cần `source /opt/ros/humble/setup.bash && source install/
 
 ## Chạy mô phỏng
 
-> Cần hoàn thành bài toán **B6 (world Gazebo)**, **B2 (scan relay)** và **B3 (docking)**
-> trước khi các lệnh dưới chạy được.
-
-**Nhiệm vụ lấy–giao pallet** (file `p6.launch.py` là một phần của bài toán B7):
+**Nhiệm vụ lấy–giao pallet**:
 
 ```bash
 ros2 launch forklift_bringup p6.launch.py
@@ -145,9 +137,6 @@ ros2 launch forklift_bringup navigation.launch.py
 
 ## Chạy xe thật
 
-> Cần hoàn thành **B1 (cầu nối ESP32)**, **B2**, **B5 (firmware chính)** và hiệu chuẩn
-> ở mục **C** trước khi chạy xe thật.
-
 Pi và laptop cần cùng mạng và cùng `ROS_DOMAIN_ID`.
 
 **Trên Pi** (ESP32 và LiDAR cắm USB vào Pi):
@@ -167,7 +156,7 @@ ros2 launch forklift_bringup mapping_real.launch.py
 ros2 launch forklift_bringup navigation_real.launch.py map:=$HOME/maps/forklift_real.yaml
 ```
 
-Nạp firmware (sau khi làm B5): mở `firmware/esp32/forklift_esp32/` bằng Arduino IDE, chọn board
+Nạp firmware: mở `firmware/esp32/forklift_esp32/` bằng Arduino IDE, chọn board
 *ESP32 Dev Module* và upload. Tham số chân, PID và encoder nằm trong
 [board_config.h](firmware/esp32/forklift_esp32/board_config.h).
 
@@ -177,47 +166,16 @@ Nạp firmware (sau khi làm B5): mở `firmware/esp32/forklift_esp32/` bằng A
   mất scan, thiếu pallet và pallet bị xoay. Xem
   [báo cáo kiểm thử](results/final/dynamic_mission/README.md).
 - Xe thật: đã lập bản đồ, định vị và điều hướng; chu trình lấy–giao tự động
-  trên xe thật chưa nghiệm thu, là hướng để nhóm sau hoàn thiện.
+  trên xe thật chưa nghiệm thu.
 
-## Bài toán cho khóa sau
-
-Mỗi bài toán ghi **yêu cầu** và **giao diện** cần khớp với phần còn lại của hệ thống.
-Cách thiết kế và thuật toán do nhóm tự chọn; được phép thay đổi giao diện nếu sửa
-đồng bộ các node liên quan và ghi lại lý do.
-
-### B. Module cần xây dựng
-
-| # | Module | Yêu cầu | Giao diện cần có |
-|---|---|---|---|
-| B1 | `forklift_hardware/scripts/esp32_bridge.py` | Node ROS 2 trên Pi nói chuyện với ESP32 qua USB/UART: gửi lệnh vận tốc bánh và lệnh nâng, đọc encoder, tính odometry, phát trạng thái, xử lý mất kết nối và lỗi an toàn. Thêm lại node vào `real.launch.py` và `CMakeLists.txt`. | Nhận `/cmd_vel` (Twist), `/safety/estop` (Bool). Phát `/odom`, `/joint_states`, `/lift/state` (`forklift_interfaces/LiftState`), `/lift/moving`, `/esp32/status`, `/diagnostics`. Service `/esp32/arm` (SetBool), `/esp32/reset`, `/lift/stop`, `/lift/reset` (Trigger). Giao thức: [docs/uart_protocol.md](docs/uart_protocol.md), tham số: `config/esp32.yaml`, `config/wheels_real.yaml`. |
-| B2 | `forklift_navigation/scripts/scan_relay.py` | Chuyển scan thô của LiDAR sang scan dùng cho định vị/điều hướng. Khi xe đang chở hàng, loại các điểm do chính pallet che LiDAR mà **không** xóa vật cản thật. | Nhận `/scan_raw`, `/mission/loaded` (Bool). Phát `/scan`. Service `~/drop_scan` (SetBool) để giả lập mất scan khi kiểm thử. Hình học xe/tải: `forklift_description/config/robot.yaml`. |
-| B3 | `forklift_task_manager/forklift_task_manager/docking.py` | Thư viện nhận dạng mặt pallet từ một khung LiDAR và quyết định khi nào đủ thẳng hàng để chèn càng. | Hàm `detect_face(scan, expected, width, expected_yaw, width_range, stats)` trả pose mặt pallet hoặc `None`; `can_advance(distance_error, lateral_error, yaw_error, lateral_tolerance, insert, yaw_tolerance)`; tiện ích `wrap(angle)`, `clamp(v, limit)`. Được `task_manager.py` và `dynamic_mission.py` gọi. |
-| B4 | `forklift_navigation/scripts/obstacle_tracking.py` | Thư viện gom cụm điểm LiDAR và theo dõi vật cản qua nhiều khung, phân loại tĩnh / động. | `cluster_points(...)`, lớp `Tracker`, hằng `STATIC`, `DYNAMIC`, `UNKNOWN`. Được `obstacle_tracker.py` và `test_py/test_obstacle_tracking.py` dùng: đọc hai file này để suy ra chữ ký hàm. |
-| B5 | `firmware/esp32/forklift_esp32/forklift_esp32.ino`, `firmware_core.h` | Chương trình chính ESP32: vòng điều khiển 100 Hz, đọc lệnh Serial, gọi PID bánh và điều khiển bước nâng, gửi telemetry 20 Hz. | Dùng `board_config.h`, `board_hal.h/.cpp`, `firmware_core.cpp` đã có. Giao thức: [docs/uart_protocol.md](docs/uart_protocol.md). |
-| B6 | `src/forklift_gazebo/` | Gói world Gazebo Fortress: kho có pallet, bridge ROS–Gazebo. | Bridge phát `/clock`, `/scan_raw`, `/imu/sim`. `forklift_bringup/launch/sim.launch.py` đang tìm `worlds/<tên>.sdf` và `config/bridge.yaml` trong gói này. |
-| B7 | `forklift_bringup/launch/p5.launch.py`, `p6.launch.py` | Launch kiểm thử nâng (P5) và nhiệm vụ lấy–giao đầy đủ trong mô phỏng (P6). | Tham khảo `sim.launch.py`, `navigation.launch.py`, `mission.launch.py`; script `scripts/run_p5_checks.py`, `run_p6_checks.py` gọi hai launch này. |
-| B8 | `forklift_navigation/scripts/auto_localize.py` | Tự ước lượng pose ban đầu của xe trên bản đồ bằng cách so khớp scan với map, rồi gửi cho AMCL. Thêm lại node vào `navigation_real.launch.py`. | Nhận `/map`, `/scan`. Phát `/initialpose` (PoseWithCovarianceStamped). |
-
-### C. Thông số cần hiệu chuẩn trên xe thật
-
-Các giá trị dưới đây đang ở mức **khởi điểm**, xe vẫn chạy nhưng chưa tốt. Mỗi chỗ
-có chú thích `[BÀI TẬP]` trong file.
-
-| # | File | Việc cần làm |
-|---|---|---|
-| C1 | `firmware/esp32/forklift_esp32/board_config.h` | Tune PI vận tốc bánh (`wheel_pi`) và đo feedforward ma sát (`wheel_static_duty`, `wheel_velocity_duty`). |
-| C2 | `src/forklift_hardware/config/wheels_real.yaml` | Hiệu chuẩn `wheel_radius` và `kinematic_sum` (nửa vết bánh hiệu dụng của skid-steer). |
-| C3 | `src/forklift_hardware/config/ekf_real.yaml` | Chọn nguồn tin cho từng trạng thái (bánh / gyro) và covariance. |
-| C4 | `src/forklift_navigation/config/nav2_mppi.yaml` | Tinh chỉnh critic MPPI để bám đường tiến/lùi và dừng chính xác trước pallet. |
-
-### Quy tắc an toàn
+## Lưu ý an toàn
 
 - **Không nới** các giới hạn an toàn: `max_wheel_speed`, `vx_max`/`vx_min`/`wz_max`,
   `command_gate.yaml`, `scan_safety`, giới hạn nâng và khóa di chuyển khi nâng.
 - Thử bánh lần đầu khi **kê xe lên**, tay đặt ở công tắc nguồn động lực.
 - Firmware chưa có watchdog Serial: nếu mất USB, bánh có thể giữ lệnh cuối, phải ngắt nguồn tay.
 
-### Gợi ý hướng đột phá
+## Hướng phát triển
 
 - Nhận dạng pallet bằng camera / thẻ ArUco thay vì chỉ LiDAR.
 - Cảm biến tải thật trên càng (loadcell / công tắc) thay cho phản hồi giả định.

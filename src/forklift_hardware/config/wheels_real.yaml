@@ -14,10 +14,7 @@ rubber:
   # CHƯA đo chu vi thật (chạy 1 m rồi chỉnh wheel_radius).
   drive_type: skid
   wheel_radius: 0.0425
-  # Nửa vết bánh hình học ly theo CAD — CHƯA tính trượt ngang của skid-steer.
-  # [BÀI TẬP] Hiệu chuẩn: cho xe quay 360° tại chỗ, so góc lệnh với góc đo bằng
-  # LiDAR/gyro, rồi tìm nửa vết bánh hiệu dụng. Tương tự chạy thẳng 1 m để
-  # kiểm tra wheel_radius (đang là bán kính danh nghĩa).
+  # Nửa vết bánh hình học ly theo CAD. Chưa hiệu chuẩn trên xe thật.
   kinematic_sum: 0.155145
   # Giữ trần 6 rad/s đã thử với firmware: 6 * 0,0425 = 0,255 m/s đi thẳng.
   # Gate tự co max_vx 0,30 về 0,255.

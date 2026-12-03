@@ -1,8 +1,6 @@
 # EKF xe thật (chạy trên Pi cùng esp32_bridge): odom bánh + gyro z MPU6050/6500.
 # State order: x y z roll pitch yaw vx vy vz vroll vpitch vyaw ax ay az.
-# Cấu hình KHỞI ĐIỂM: fuse vx, vy, vyaw của bánh và vyaw của gyro, covariance mặc định.
-# [BÀI TẬP] So sánh góc quay từ odom bánh, gyro và LiDAR khi xe quay tại chỗ;
-# quyết định nên tin nguồn nào cho từng trạng thái và chỉnh covariance cho phù hợp.
+# Fuse vx, vy, vyaw của bánh và vyaw của gyro, covariance mặc định. Chưa tinh chỉnh.
 ekf_filter_node:
   ros__parameters:
     use_sim_time: false

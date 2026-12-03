@@ -1,6 +1,5 @@
-# MPPI cho Nav2 Humble. Trọng số critic và tham số lấy mẫu đang ở giá trị MẶC ĐỊNH của Nav2.
-# [BÀI TẬP] Tinh chỉnh để xe bám đúng đường tiến/lùi và dừng chính xác trước pallet.
-# KHÔNG nới vx_max / vx_min / wz_max và CostCritic: đó là giới hạn an toàn.
+# MPPI cho Nav2 Humble. Trọng số critic và tham số lấy mẫu theo mặc định của Nav2.
+# vx_max / vx_min / wz_max và CostCritic là giới hạn an toàn, không nới.
 controller_server:
   ros__parameters:
     controller_frequency: 20.0
