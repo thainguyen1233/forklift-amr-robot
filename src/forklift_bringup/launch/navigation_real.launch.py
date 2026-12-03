@@ -238,23 +238,4 @@ def generate_launch_description():
             'staging_distance':LaunchConfiguration('staging_distance'),'pallet_face_width':LaunchConfiguration('pallet_face_width')}),
         Node(package='rviz2',executable='rviz2',arguments=['-d',str(Path(share('forklift_bringup'))/'rviz/mission.rviz')],
              parameters=[{'use_sim_time':False}],condition=IfCondition(LaunchConfiguration('rviz')),output='screen'),
-        # Chạy một lần rồi thoát. --strict: phòng đối xứng (hai tư thế gần ngang điểm) hoặc
-        # khớp < 50 % thì không gửi, người vận hành đặt tay. --if-unlocalized: đã đặt tay
-        # trước khi scan tới thì không ghi đè. 120 s vì scan qua Wi-Fi có lúc tới rất muộn.
-        Node(package='forklift_navigation',executable='auto_localize.py',
-             arguments=['--global','--strict','--if-unlocalized','--wait','120'],
-             parameters=[{'use_sim_time':False}],output='screen',
-             condition=IfCondition(PythonExpression(["'",LaunchConfiguration('auto_localize'),"'=='true' and '",
-                                                     LaunchConfiguration('localize_strict'),"'=='true'"]))),
-        Node(package='forklift_navigation',executable='auto_localize.py',
-             arguments=['--global','--if-unlocalized','--wait','120'],
-             parameters=[{'use_sim_time':False}],output='screen',
-             condition=IfCondition(PythonExpression(["'",LaunchConfiguration('auto_localize'),"'=='true' and '",
-                                                     LaunchConfiguration('localize_strict'),"'!='true'"]))),
-        # 12/11/2026 (người dùng yêu cầu): nhớ pose AMCL mỗi 2 s vào ~/.ros/forklift_last_pose.json.
-        # Lần khởi động sau, phòng gần đối xứng cho hai tư thế ngang điểm thì auto_localize chọn
-        # tư thế gần pose nhớ (≤ 0,5 m, ≤ 35°) thay vì bắt đặt 2D Pose Estimate tay.
-        Node(package='forklift_navigation',executable='auto_localize.py',name='pose_memory',
-             arguments=['--remember'],
-             parameters=[{'use_sim_time':False}],condition=IfCondition(LaunchConfiguration('auto_localize')),output='screen'),
     ])

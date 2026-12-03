@@ -66,10 +66,6 @@ def setup(context):
     if imu:
         bridge['publish_odom_tf'] = False
     nodes = [
-        Node(package='forklift_hardware', executable='esp32_bridge.py',
-             parameters=[config, bridge], remappings=[('/odom', '/wheel/odometry')] if imu else [],
-             output='screen',
-             on_exit=shutdown('ESP32 bridge exited')),
         Node(package='forklift_control', executable='command_gate.py',
              parameters=[str(Path(share('forklift_control'))/'config/command_gate.yaml'), gate],
              output='screen', on_exit=shutdown('Command gate exited')),

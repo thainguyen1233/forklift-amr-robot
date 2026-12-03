@@ -21,10 +21,8 @@ def setup(context):
     autostart=LaunchConfiguration('autostart').perform(context).lower()=='true'
     use_ekf=LaunchConfiguration('use_ekf').perform(context).lower()=='true'
     p6=LaunchConfiguration('p6').perform(context)=='true'
-    relay=Node(package='forklift_navigation',executable='scan_relay.py',parameters=[common,{'p6_load_filter':p6, 'geometry_file':str(Path(share('forklift_description'))/'config/robot.yaml')}],output='screen',
-               on_exit=EmitEvent(event=Shutdown(reason='Scan relay exited')))
     if mode=='mapping':
-        return [relay,Node(package='forklift_navigation',executable='probability_slam',name='slam_toolbox',
+        return [Node(package='forklift_navigation',executable='probability_slam',name='slam_toolbox',
                      parameters=[str(Path(share('forklift_navigation'))/'config/slam.yaml'),common],output='screen',
                      on_exit=EmitEvent(event=Shutdown(reason='SLAM exited'))),
                 IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
@@ -173,7 +171,7 @@ def setup(context):
     config['map_server']['ros__parameters']['yaml_filename']=str(map_file.resolve())
     fd,path=tempfile.mkstemp(prefix='forklift_nav2_',suffix='.yaml')
     with os.fdopen(fd,'w') as stream:yaml.safe_dump(config,stream)
-    nodes=[relay]
+    nodes=[]
     # Bước 2 né vật (01/11/2026): nhận biết vật tĩnh/động, CHỈ hiển thị/công bố, không lái xe.
     if LaunchConfiguration('obstacle_tracker').perform(context)=='true':
         nodes.append(Node(package='forklift_navigation',executable='obstacle_tracker.py',

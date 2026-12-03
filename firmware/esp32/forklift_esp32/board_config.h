@@ -79,40 +79,23 @@ constexpr bool simple_serial = true;
 constexpr uint32_t control_period_us = 10000;
 constexpr uint32_t telemetry_period_us = 50000;  // 20 Hz
 
-// Thông số PI vận tốc bánh xe — ĐỔI MOTOR 60 rpm 10/11/2026, giá trị KHỞI ĐIỂM, CHƯA THỬ.
-// Bản cũ (motor 280 rpm, đã kiểm trên sàn 29/10): Kp 0,1 / Ki 0,5.
-// Cách suy ra: khâu bánh có độ lợi tĩnh ≈ 1/velocity_duty (rad/s trên mỗi đơn vị duty).
-// Motor cũ ~1/0,028 ≈ 36, motor mới ~1/0,14 ≈ 7 -> độ lợi giảm ~5 lần. Giữ băng thông vòng
-// kín như cũ thì nhân Kp, Ki ~4,5 lần (giữ tỉ lệ Ki/Kp = 5, tức zero PI ở 5 rad/s).
-// Nhiễu lượng tử vận tốc cũng giảm cùng tỉ lệ vì CPR tăng ~4,8 lần (1 xung/10 ms: 0,67 ->
-// 0,14 rad/s), nên Kp lớn hơn KHÔNG làm duty rung hơn bản cũ (≈ 0,07 duty mỗi xung).
-// Hộp số 1:103 phản xạ quán tính xe về motor nhỏ đi ~23 lần -> khâu nhanh hơn, ít vọt lố.
-// Chỉnh trên sàn bằng lệnh G,kp,ki,0 + floor_tune.py: dính-trượt ở 0,8 rad/s -> tăng Ki;
-// vọt > 15 % hoặc rung khi đứng tốc độ -> giảm Kp.
+// Thông số PI vận tốc bánh xe (FL, FR, RL, RR) — GIÁ TRỊ KHỞI ĐIỂM, CHƯA TINH CHỈNH.
+// [BÀI TẬP] Tự xác định Kp, Ki cho motor GA25-370 60 rpm trên sàn thật:
+//  - Đo đáp ứng bước vận tốc (gửi lệnh G,kp,ki,0 qua Serial, đọc dòng V của telemetry).
+//  - Tiêu chí gợi ý: vọt lố < 15 %, thời gian xác lập < 0,5 s, bám ổn ở 0,8 rad/s.
+//  - Ghi lại đồ thị và bộ số cuối cùng trong báo cáo.
 constexpr forklift_mcu::Gains wheel_pi[4] = {
-  {0.45, 2.2, 0.0},  // FL
-  {0.45, 2.2, 0.0},  // FR
-  {0.45, 2.2, 0.0},  // RL
-  {0.45, 2.2, 0.0},  // RR
+  {0.1, 0.5, 0.0},  // FL
+  {0.1, 0.5, 0.0},  // FR
+  {0.1, 0.5, 0.0},  // RL
+  {0.1, 0.5, 0.0},  // RR
 };
 
-// Feedforward bù ma sát (FL, FR, RL, RR) — đặt 0 thì quay về PI thuần như cũ.
-// Không có phần này, ở tốc độ thấp khâu I phải tích lũy vài giây mới đủ duty để bánh
-// bứt khỏi ma sát tĩnh, rồi bánh giật quá đà.
-// wheel_static_duty: duty nhỏ nhất để bánh VẪN QUAY ĐỀU ở tốc độ thấp (đo bằng
-//   lệnh P, giảm dần duty tới khi bánh dừng) — không lấy duty bứt khởi động.
-// wheel_velocity_duty: duty thêm cho mỗi rad/s = (duty2-duty1)/(v2-v1) từ dòng V.
+// Feedforward bù ma sát: duty = static + velocity·ω (FL, FR, RL, RR). 0 = PI thuần.
+// [BÀI TẬP] Đo bằng lệnh P (duty thô) trên sàn ở nhiều mức duty, khớp đường thẳng duty–ω.
 // Ràng buộc firmware: static < max_duty và velocity*max_wheel_rad_s <= max_duty.
-// Motor cũ 280 rpm đo 29/10 trên sàn: 0,19 + 0,028·ω (kê bánh 0,12 + 0,02·ω).
-// MOTOR MỚI 60 rpm — ƯỚC LƯỢNG 10/11/2026, CHƯA ĐO:
-//  - velocity: điện áp phản điện ~ tỉ lệ tốc độ trục motor. Không tải 60 rpm = 6,28 rad/s ở
-//    100 % (12 V), trừ phần ma sát ~0,12 -> (1-0,12)/6,28 ≈ 0,14 duty/(rad/s).
-//  - static: ma sát trong motor (~0,12 khi kê bánh, cùng thân motor) giữ nguyên; phần do tải
-//    sàn (cũ +0,07) chia cho tỉ số truyền mới ~4,8 -> +0,015 -> ~0,13.
-//  => duty ≈ 0,13 + 0,14·ω; 6 rad/s cần ~0,97: SÁT TRẦN, gần như không còn dư cho PI.
-// Đo lại bằng lệnh P trên sàn (0,3/0,5/0,7/0,9 tiến và lùi) rồi khớp đường thẳng.
-constexpr double wheel_static_duty[4] = {0.13, 0.13, 0.13, 0.13};
-constexpr double wheel_velocity_duty[4] = {0.14, 0.14, 0.14, 0.14};
+constexpr double wheel_static_duty[4] = {0.0, 0.0, 0.0, 0.0};
+constexpr double wheel_velocity_duty[4] = {0.0, 0.0, 0.0, 0.0};
 
 // =============================================================================
 // THÔNG SỐ TRỤC VÍT ME VÀ HÀNH TRÌNH NÂNG HẠ

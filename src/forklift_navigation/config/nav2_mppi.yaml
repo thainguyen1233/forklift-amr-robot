@@ -1,5 +1,6 @@
-# Opt-in experiment for Nav2 Humble 1.1.20. AMCL, map, approved path,
-# goal checker, footprint updates and downstream smoother/gates stay unchanged.
+# MPPI cho Nav2 Humble. Trọng số critic và tham số lấy mẫu đang ở giá trị MẶC ĐỊNH của Nav2.
+# [BÀI TẬP] Tinh chỉnh để xe bám đúng đường tiến/lùi và dừng chính xác trước pallet.
+# KHÔNG nới vx_max / vx_min / wz_max và CostCritic: đó là giới hạn an toàn.
 controller_server:
   ros__parameters:
     controller_frequency: 20.0
@@ -7,17 +8,17 @@ controller_server:
       plugin: forklift_navigation/GuardedMPPIController
       motion_model: DiffDrive
       model_dt: 0.05
-      time_steps: 40
+      time_steps: 56
       batch_size: 1000
       iteration_count: 1
       vx_max: 0.25
       vx_min: -0.16
       vy_max: 0.0
       wz_max: 0.6
-      vx_std: 0.12
+      vx_std: 0.2
       vy_std: 0.1
-      wz_std: 0.25
-      temperature: 0.15
+      wz_std: 0.4
+      temperature: 0.3
       gamma: 0.015
       visualize: false
       regenerate_noises: false
@@ -44,34 +45,34 @@ controller_server:
       GoalCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 8.0
-        threshold_to_consider: 0.5
+        cost_weight: 5.0
+        threshold_to_consider: 1.4
       GoalAngleCritic:
         enabled: true
         cost_power: 1
         cost_weight: 3.0
-        threshold_to_consider: 0.035
+        threshold_to_consider: 0.5
       PathAlignCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 10.0
-        max_path_occupancy_ratio: 0.0
-        offset_from_furthest: 2
-        trajectory_point_step: 2
-        threshold_to_consider: 0.15
-        use_path_orientations: true
+        cost_weight: 14.0
+        max_path_occupancy_ratio: 0.05
+        offset_from_furthest: 20
+        trajectory_point_step: 4
+        threshold_to_consider: 0.5
+        use_path_orientations: false
       PathFollowCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 8.0
-        offset_from_furthest: 6
-        threshold_to_consider: 0.05
+        cost_weight: 5.0
+        offset_from_furthest: 5
+        threshold_to_consider: 1.4
       PathAngleCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 3.0
-        offset_from_furthest: 3
-        threshold_to_consider: 0.15
-        max_angle_to_furthest: 0.6
+        cost_weight: 2.0
+        offset_from_furthest: 4
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 1.0
         # This Humble release uses forward_preference, not the newer mode enum.
         forward_preference: false

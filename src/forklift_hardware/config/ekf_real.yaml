@@ -1,9 +1,8 @@
 # EKF xe thật (chạy trên Pi cùng esp32_bridge): odom bánh + gyro z MPU6050/6500.
 # State order: x y z roll pitch yaw vx vy vz vroll vpitch vyaw ax ay az.
-# Khác SIM (forklift_control/config/ekf.yaml): KHÔNG fuse vyaw của bánh. Bánh
-# mecanum trượt khi quay chậm: 29/10/2026 odom báo quay 19° trong khi LiDAR chỉ
-# thấy ~4° -> góc quay lấy hoàn toàn từ gyro. vx/vy vẫn từ bánh (cũng có trượt,
-# AMCL phải chịu phần đó). Covariance đo được chưa hiệu chuẩn.
+# Cấu hình KHỞI ĐIỂM: fuse vx, vy, vyaw của bánh và vyaw của gyro, covariance mặc định.
+# [BÀI TẬP] So sánh góc quay từ odom bánh, gyro và LiDAR khi xe quay tại chỗ;
+# quyết định nên tin nguồn nào cho từng trạng thái và chỉnh covariance cho phù hợp.
 ekf_filter_node:
   ros__parameters:
     use_sim_time: false
@@ -22,7 +21,7 @@ ekf_filter_node:
     transform_timeout: 0.05
     odom0: /wheel/odometry
     odom0_config: [false, false, false, false, false, false,
-                   true,  true, false, false, false, false,
+                   true,  true, false, false, false, true,
                   false, false, false]
     odom0_queue_size: 10
     odom0_differential: false
