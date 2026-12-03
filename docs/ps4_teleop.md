@@ -73,7 +73,7 @@ Vì thế khi nâng cao, cần hạ càng về vùng vận chuyển trước khi
 
 ## Xe thật (ESP32)
 
-Cắm tay cầm vào **laptop** (cùng `ROS_DOMAIN_ID`/CycloneDDS với Pi), Pi chạy
+Cắm tay cầm vào **laptop** (cùng `ROS_DOMAIN_ID` với Pi), Pi chạy
 `real.launch.py` như khi dùng bàn phím. Trên laptop:
 
 ```bash

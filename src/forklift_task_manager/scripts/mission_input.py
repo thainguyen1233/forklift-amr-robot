@@ -58,7 +58,7 @@ NAV2_FAILURES = {
     'START_IN_LETHAL': 'Diem xuat phat nam trong o vat can: lui vai cm khoi tuong hoac dinh vi lai',
     'GOAL_CORRIDOR_BLOCKED': 'Hanh lang thang cuoi vao dich bi chan: chon o rong hon',
     'NO_ROUTE': 'Planner khong lap duoc duong',
-    'TF_STALE': 'TF/odom tre (Wi-Fi): kiem tra ket noi Pi-laptop, RMW cyclonedds',
+    'TF_STALE': 'TF/odom tre (Wi-Fi): kiem tra ket noi Pi-laptop',
     'TF_ERROR': 'Loi TF map/odom/base_link: kiem tra AMCL va EKF',
     'UNKNOWN': 'Nav2 huy ma khong ghi ly do: xem log controller_server/behavior_server',
 }

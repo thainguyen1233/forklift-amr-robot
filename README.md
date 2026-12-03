@@ -52,7 +52,7 @@ Thông số đo đạc của xe nằm trong [config/robot_measurements.yaml](con
 ```
    Raspberry Pi (trên xe)                         Laptop
  ┌──────────────────────────┐   Wi-Fi /    ┌──────────────────────────────┐
- │ LiDAR driver ─► /scan_raw│ CycloneDDS   │ AMCL + EKF ─► Nav2 (MPPI)    │
+ │ LiDAR driver ─► /scan_raw│ ROS 2 DDS    │ AMCL + EKF ─► Nav2 (MPPI)    │
  │ MPU6500 ─► /imu          │◄────────────►│ Task manager (lấy–giao)      │
  │ esp32_bridge ◄─ command  │              │ RViz + panel nhiệm vụ        │
  │        gate              │              └──────────────────────────────┘
@@ -97,7 +97,7 @@ git clone https://github.com/thainguyen1233/forklift-amr-robot.git forklift
 cd forklift
 source /opt/ros/humble/setup.bash
 
-sudo apt install python3-colcon-common-extensions python3-rosdep ros-humble-rmw-cyclonedds-cpp
+sudo apt install python3-colcon-common-extensions python3-rosdep
 rosdep update
 rosdep install --from-paths src --ignore-src --rosdistro humble -r -y
 colcon build --symlink-install
@@ -148,14 +148,7 @@ ros2 launch forklift_bringup navigation.launch.py
 > Cần hoàn thành **B1 (cầu nối ESP32)**, **B2**, **B5 (firmware chính)** và hiệu chuẩn
 > ở mục **C** trước khi chạy xe thật.
 
-Hai máy dùng chung `ROS_DOMAIN_ID` và **bắt buộc dùng CycloneDDS**. Fast DDS mặc định
-làm `/tf` qua Wi-Fi trễ 1–3 s, khiến định vị và nhiệm vụ bị lỗi.
-
-```bash
-export ROS_DOMAIN_ID=0
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI=file://$HOME/ros_ws/forklift/config/cyclonedds_unicast.xml
-```
+Pi và laptop cần cùng mạng và cùng `ROS_DOMAIN_ID`.
 
 **Trên Pi** (ESP32 và LiDAR cắm USB vào Pi):
 
